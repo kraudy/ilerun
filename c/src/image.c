@@ -3856,7 +3856,7 @@ static int build_runtime_boundaries(IbmiLoaded *image,
             int callable = strcmp(imp->kind, "procedure") == 0
                         || imp->reloc_type == 0x0100;
             char name[80];
-            uint64_t address;
+            uint64_t address = 0;
             if (imp_name == NULL && imp->ordinal > 0) {
                 size_t k;
                 for (k = 0; k < obj->n_import_call_sites; k++) {

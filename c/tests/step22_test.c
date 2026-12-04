@@ -1481,6 +1481,8 @@ static void test_fixed_format_fail_closed_and_plist(void)
             if (cpid == 0) {
                 (void)setenv("IBMI_PG_CONNINFO", "postgresql://ibmi:SuperSecretCC@127.0.0.1/ibmi", 1);
                 (void)setenv("IBMI_API_TOKEN", "TokSecretCC_999", 1);
+                (void)setenv("MAKEFLAGS", " -- IBMI_PG_CONNINFO=host=127.0.0.1 password=MakeSecretCC_777", 1);
+                (void)setenv("WRAPPER_ENV", "prefix PGPASSWORD=WrapSecretCC_888", 1);
                 execl(g_ibmic, g_ibmic, "--include-dir", g_inc_dir, "--cc", probe_cc,
                       "-o", cc_out_so, sub_src, (char *)NULL);
                 _exit(127);
@@ -1499,6 +1501,11 @@ static void test_fixed_format_fail_closed_and_plist(void)
                 CHECK(strstr(dump_txt, "IBMI_API_TOKEN") == NULL
                       && strstr(dump_txt, "TokSecretCC_999") == NULL,
                       "compiler child env scrubbed of IBMI_API_TOKEN");
+                CHECK(strstr(dump_txt, "MAKEFLAGS=") == NULL
+                      && strstr(dump_txt, "MakeSecretCC_777") == NULL,
+                      "compiler child env scrubbed of MAKEFLAGS / embedded PG secret");
+                CHECK(strstr(dump_txt, "WrapSecretCC_888") == NULL,
+                      "compiler child env scrubbed of embedded PGPASSWORD secret");
                 {
                     char bad_fd[32];
                     snprintf(bad_fd, sizeof(bad_fd), "\n%d\n", leak_pipe[0]);

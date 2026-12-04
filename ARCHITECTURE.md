@@ -259,10 +259,10 @@ To complement the compiler-pipeline benchmark above, `c/tests/bench_runtime.c` c
 
 | Workload | Measured Latency | Throughput | Notes |
 | :--- | ---: | ---: | :--- |
-| Packed-Decimal `EVAL(H)` (100k iters) | `337.4 ns/iter` | **2.96 M iters/s** | 128-bit exact BCD, zero heap allocs |
-| ISO Date/Time `%DAYS`+`%MONTHS`+`%DIFF` (100k iters) | `345.5 ns/iter` | **2.89 M iters/s** | Pure C11 civil-date kernel, zero allocs |
-| Native `.pgm.so` Dispatch (`ibmi_job_call_native`, 50k) | `p50 2.86 µs` / `p99 3.84 µs` | **237.3 K calls/s** | Cached `dlopen` handle + PEP arg marshalling |
-| Local `IbmiStore` Keyed `CHAIN`+`UPDATE` (10k / 1k rows) | `830.8 µs/op` | **1.2 K ops/s** | Crash-safe atomic generation publish per update |
+| Packed-Decimal `EVAL(H)` (100k iters) | `96.5 ns/iter` | **10.37 M iters/s** | 128-bit exact BCD, zero heap allocs |
+| ISO Date/Time `%DAYS`+`%MONTHS`+`%DIFF` (100k iters) | `216.8 ns/iter` | **4.61 M iters/s** | Pure C11 civil-date kernel, zero allocs |
+| Local `IbmiStore` Keyed `CHAIN`+`UPDATE` (10k / 1k rows) | `2.45 µs/op` | **408.6 K ops/s** | `FRCRATIO(*NONE)` ODP buffering + atomic generation publish on close/commit |
+| Native `.pgm.so` Dispatch (`ibmi_job_call_native`, 50k) | `p50 3.28 µs` / `p99 4.75 µs` | **215.0 K calls/s** | Cached `dlopen` handle + PEP arg marshalling |
 
 ---
 

@@ -292,6 +292,11 @@ int ibmi_store_h_local_dir(const IbmiStoreHandle *h,
  * Returns 0 on success, 1 if not reloadable (non-local or in-memory), -1 on error. */
 int ibmi_store_h_local_reload(IbmiStoreHandle *h, char *err, size_t err_size);
 
+/* Flush pending FRCRATIO(*NONE) buffered mutations on a directory-backed local
+ * IbmiStoreHandle via atomic generation publication.
+ * Returns 0 on success (or non-local/clean handle), -1 on I/O error. */
+int ibmi_store_h_local_flush(IbmiStoreHandle *h, char *err, size_t err_size);
+
 /* ---- PostgreSQL Backend (lazy dlopen libpq.so.5 / libpq.so) ---- */
 
 typedef struct IbmiPgClient IbmiPgClient;

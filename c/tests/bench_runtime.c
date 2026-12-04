@@ -103,19 +103,37 @@ int main(int argc, char **argv)
 {
     const char *include_dir = "include";
     const char *cc_bin = "cc";
+    const char *tmpdir_env;
     int i;
-    char tmp_dir[] = "/tmp/ilerun_bench_XXXXXX";
+    char tmp_dir[448];
     char src_dir[512], lib_dir[512], lib_spec[544], pbuf[640], err[512];
     char cpu_model[128];
     IbmiJob job;
     IbmiBuildCtx bctx;
     IbmiBuildResult bres;
 
+    (void)setvbuf(stdout, NULL, _IOLBF, 0u);
+
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--include-dir") == 0 && i + 1 < argc) {
             include_dir = argv[++i];
         } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
             cc_bin = argv[++i];
+        }
+    }
+
+    tmpdir_env = getenv("TMPDIR");
+    if (tmpdir_env == NULL || tmpdir_env[0] == '\0') {
+        tmpdir_env = "/tmp";
+    }
+    {
+        size_t tlen = strlen(tmpdir_env);
+        while (tlen > 1u && tmpdir_env[tlen - 1u] == '/') {
+            tlen--;
+        }
+        if (snprintf(tmp_dir, sizeof(tmp_dir), "%.*s/ilerun_bench_XXXXXX",
+                     (int)tlen, tmpdir_env) >= (int)sizeof(tmp_dir)) {
+            snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/ilerun_bench_XXXXXX");
         }
     }
 

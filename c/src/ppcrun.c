@@ -2611,7 +2611,22 @@ static int rpg_child_call_cb(void *ctx_ptr, PpcMachine *caller,
         PpcJobFile *jf = &caller->job_files[i];
         if (jf->kind == PPC_FILE_DISK && jf->store != NULL
                 && !jf->is_store_handle) {
-            ibmi_store_suspend((IbmiStore *)jf->store);
+            if (ibmi_store_suspend((IbmiStore *)jf->store) != IBMI_STORE_OK) {
+                size_t k;
+                for (k = 0; k < i; k++) {
+                    PpcJobFile *prev = &caller->job_files[k];
+                    if (prev->kind == PPC_FILE_DISK && prev->store != NULL
+                            && !prev->is_store_handle) {
+                        (void)ibmi_store_resume((IbmiStore *)prev->store, NULL, 0u);
+                    }
+                }
+                if (stop_out != NULL && stop_size > 0u) {
+                    snprintf(stop_out, stop_size,
+                             "child call: failed to flush/suspend open store '%s'",
+                             jf->name);
+                }
+                return -1;
+            }
         }
     }
     memset(&bridge, 0, sizeof(bridge));

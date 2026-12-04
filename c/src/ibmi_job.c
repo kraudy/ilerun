@@ -291,7 +291,15 @@ void ibmi_job_free(IbmiJob *job)
         return;
     }
 
-    /* Destroy ALL active activation groups FIRST (before closing remaining
+    /* Roll back and end any active *JOB-scoped commitment control FIRST while
+     * open handles still hold LOCK_EX, so local rollback restores pre-tx
+     * snapshots and discards uncommitted FRCRATIO(*NONE) dirty buffers cleanly
+     * without flushing uncommitted writes to disk. */
+    if (job->job_cmtctl.active) {
+        (void)cmtctl_end_internal(job, &job->job_cmtctl, NULL, 0u);
+    }
+
+    /* Destroy ALL active activation groups next (before closing remaining
      * open files and BEFORE dlclose() of loaded_sos[], because module dtors
      * live inside .pgm.so / .srvpgm.so). */
     for (i = IBMI_JOB_MAX_ACTGRPS; i > 0u; i--) {
@@ -301,12 +309,6 @@ void ibmi_job_free(IbmiJob *job)
     }
     job->actgrp_count = 0u;
     job->current_actgrp_id = 0u;
-
-    /* Roll back and end any active *JOB-scoped commitment control BEFORE
-     * closing remaining files. */
-    if (job->job_cmtctl.active) {
-        (void)cmtctl_end_internal(job, &job->job_cmtctl, NULL, 0u);
-    }
 
     memset(job->overrides, 0, sizeof(job->overrides));
     job->override_count = 0u;
@@ -719,7 +721,7 @@ int ibmi_job_close_file(IbmiJob *job, IbmiStoreHandle *handle)
     for (i = 0; i < job->open_file_count; i++) {
         if (job->open_files[i] == handle) {
             size_t j;
-            (void)ibmi_store_h_close(handle);
+            IbmiStoreStatus close_rc = ibmi_store_h_close(handle);
             for (j = i + 1u; j < job->open_file_count; j++) {
                 job->open_files[j - 1u] = job->open_files[j];
                 memcpy(job->open_file_names[j - 1u], job->open_file_names[j],
@@ -734,7 +736,7 @@ int ibmi_job_close_file(IbmiJob *job, IbmiStoreHandle *handle)
             job->open_file_names[job->open_file_count][0] = '\0';
             job->open_file_libs[job->open_file_count][0] = '\0';
             job->open_file_actgrp_ids[job->open_file_count] = 0u;
-            return 0;
+            return (close_rc == IBMI_STORE_OK) ? 0 : -1;
         }
     }
     return -1;
@@ -2120,8 +2122,9 @@ int ibmi_job_strcmtctl(IbmiJob *job, IbmiCmtLckLvl lcklvl, IbmiCmtScope scope,
                 && job->open_file_actgrp_ids[i] != job->current_actgrp_id) {
             continue;
         }
-        if (cmtctl_snapshot_handle_into(cmt, job->open_files[i],
-                                        err, err_size) != 0) {
+        if (ibmi_store_h_local_flush(job->open_files[i], err, err_size) != 0
+                || cmtctl_snapshot_handle_into(cmt, job->open_files[i],
+                                               err, err_size) != 0) {
             cmtctl_free_snapshots(cmt);
             memset(cmt, 0, sizeof(*cmt));
             return -1;
@@ -2183,6 +2186,17 @@ int ibmi_job_commit(IbmiJob *job, char *err, size_t err_size)
         return 0;
     }
 
+    /* Flush all buffered local handles in scope BEFORE refreshing disk snapshots
+     * so committed mutations become durable and part of the new commit point. */
+    for (i = 0u; i < job->open_file_count; i++) {
+        if (cmt->scope == IBMI_CMT_SCOPE_ACTGRP
+                && job->open_file_actgrp_ids[i] != job->current_actgrp_id) {
+            continue;
+        }
+        if (ibmi_store_h_local_flush(job->open_files[i], err, err_size) != 0) {
+            return -1;
+        }
+    }
     if (cmt->snapshots != NULL) {
         for (i = 0u; i < IBMI_CMT_MAX_SNAPSHOTS; i++) {
             if (cmt->snapshots[i].in_use) {
@@ -2254,11 +2268,28 @@ extern char **environ;
 
 static int safe_spawn_is_secret_env(const char *entry)
 {
+    if (entry == NULL) {
+        return 1;
+    }
     return strncmp(entry, "IBMI_PG_CONNINFO=", 17u) == 0
+        || strncmp(entry, "IBMI_PG_ADMIN_CONNINFO=", 23u) == 0
         || strncmp(entry, "IBMI_API_TOKEN=", 15u) == 0
         || strncmp(entry, "PGPASSWORD=", 11u) == 0
         || strncmp(entry, "PGPASSFILE=", 11u) == 0
-        || strncmp(entry, "DATABASE_URL=", 13u) == 0;
+        || strncmp(entry, "PGSSLKEY=", 9u) == 0
+        || strncmp(entry, "PGSERVICEFILE=", 14u) == 0
+        || strncmp(entry, "DATABASE_URL=", 13u) == 0
+        || strncmp(entry, "MAKEFLAGS=", 10u) == 0
+        || strncmp(entry, "MFLAGS=", 7u) == 0
+        || strncmp(entry, "GNUMAKEFLAGS=", 13u) == 0
+        || strstr(entry, "IBMI_PG_CONNINFO=") != NULL
+        || strstr(entry, "IBMI_PG_ADMIN_CONNINFO=") != NULL
+        || strstr(entry, "IBMI_API_TOKEN=") != NULL
+        || strstr(entry, "PGPASSWORD=") != NULL
+        || strstr(entry, "PGPASSFILE=") != NULL
+        || strstr(entry, "PGSSLKEY=") != NULL
+        || strstr(entry, "PGSERVICEFILE=") != NULL
+        || strstr(entry, "DATABASE_URL=") != NULL;
 }
 
 static int safe_spawn_resolve_cmd(const char *cmd, char *out, size_t cap)

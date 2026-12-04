@@ -938,6 +938,123 @@ static void test_live_pg18(const char *pg_conninfo, const char *ibmic_bin,
     rm_rf(tmp_dir, 0);
 }
 
+static void test_buffered_rla_and_cmtctl(void)
+{
+    char tmp_dir[] = "/tmp/s23_buf_XXXXXX";
+    char store_path[512];
+    char lib_spec[560];
+    char err[256];
+    IbmiStoreLayout layout;
+    IbmiJob job;
+    IbmiStoreHandle *h = NULL;
+    uint8_t rec[12], out[12];
+    uint8_t key[4];
+    uint64_t ord = 0u;
+
+    CHECK(mkdtemp(tmp_dir) != NULL, "mkdtemp for buffered RLA test");
+    snprintf(store_path, sizeof(store_path), "%s/BUF1", tmp_dir);
+
+    memset(&layout, 0, sizeof(layout));
+    snprintf(layout.name, sizeof(layout.name), "BUF1");
+    snprintf(layout.format, sizeof(layout.format), "BUF1R");
+    memset(layout.dds_sha256, '0', 64u);
+    layout.dds_sha256[64] = '\0';
+    snprintf(layout.provenance, sizeof(layout.provenance), "dds-derived-provisional");
+    layout.unique = 1;
+    layout.field_count = 2u;
+    snprintf(layout.fields[0].name, sizeof(layout.fields[0].name), "ID");
+    layout.fields[0].type = IBMI_FIELD_PACKED;
+    layout.fields[0].digits = 7u;
+    layout.fields[0].decimals = 0u;
+    layout.fields[0].length = 4u;
+    layout.fields[0].offset = 0u;
+    snprintf(layout.fields[1].name, sizeof(layout.fields[1].name), "TAG");
+    layout.fields[1].type = IBMI_FIELD_CHAR;
+    layout.fields[1].length = 8u;
+    layout.fields[1].offset = 4u;
+    layout.record_length = 12u;
+    layout.key_count = 1u;
+    layout.keys[0].field_index = 0u;
+
+    CHECK(ibmi_store_create(&layout, store_path, err, sizeof(err)) == 0,
+          "create BUF1 store: %s", err);
+
+    ibmi_job_init(&job);
+    ibmi_job_set_curlib(&job, "BUFLIB");
+    snprintf(lib_spec, sizeof(lib_spec), "BUFLIB=%s", tmp_dir);
+    CHECK(ibmi_job_add_lib(&job, lib_spec, err, sizeof(err)) == 0,
+          "add BUFLIB: %s", err);
+
+    /* 1. Buffered WRITE + same-key in-place UPDATE + duplicate-key rejection + close durability */
+    CHECK(ibmi_job_open_file(&job, "BUFLIB", "BUF1", IBMI_STORE_UPDATE,
+                             &h, err, sizeof(err)) == 0,
+          "open BUF1 update: %s", err);
+    /* Row 1: ID=1, TAG="INIT    " */
+    rec[0] = 0x00; rec[1] = 0x00; rec[2] = 0x00; rec[3] = 0x1F;
+    memcpy(rec + 4, "INIT    ", 8u);
+    CHECK(ibmi_store_h_write(h, rec, sizeof(rec), &ord) == IBMI_STORE_OK,
+          "buffered WRITE row 1");
+    /* Duplicate key immediately rejected even while buffered */
+    CHECK(ibmi_store_h_write(h, rec, sizeof(rec), &ord) == IBMI_STORE_DUPLICATE_KEY,
+          "buffered duplicate WRITE must fail immediately");
+    /* Same-key in-place UPDATE */
+    memcpy(key, rec, 4u);
+    CHECK(ibmi_store_h_chain(h, key, sizeof(key), out, sizeof(out), &ord) == IBMI_STORE_OK,
+          "CHAIN row 1");
+    memcpy(rec + 4, "UPDATED ", 8u);
+    CHECK(ibmi_store_h_update(h, rec, sizeof(rec)) == IBMI_STORE_OK,
+          "buffered same-key UPDATE row 1");
+    /* Close flushes atomically */
+    CHECK(ibmi_job_close_file(&job, h) == 0, "close BUF1");
+    h = NULL;
+
+    /* Reopen and verify durable update */
+    CHECK(ibmi_job_open_file(&job, "BUFLIB", "BUF1", IBMI_STORE_UPDATE,
+                             &h, err, sizeof(err)) == 0,
+          "reopen BUF1: %s", err);
+    memset(out, 0, sizeof(out));
+    CHECK(ibmi_store_h_chain(h, key, sizeof(key), out, sizeof(out), &ord) == IBMI_STORE_OK
+              && memcmp(out + 4, "UPDATED ", 8u) == 0,
+          "reopened BUF1 must contain durably flushed UPDATED row");
+
+    /* 2. STRCMTCTL + buffered mutation + ROLBK discards dirty writes cleanly */
+    CHECK(ibmi_job_strcmtctl(&job, IBMI_CMT_LCKLVL_CHG, IBMI_CMT_SCOPE_JOB,
+                             err, sizeof(err)) == 0,
+          "STRCMTCTL failed: %s", err);
+    memcpy(rec + 4, "ROLLED  ", 8u);
+    CHECK(ibmi_store_h_update(h, rec, sizeof(rec)) == IBMI_STORE_OK,
+          "buffered UPDATE inside tx");
+    CHECK(ibmi_job_rolbk(&job, err, sizeof(err)) == 0,
+          "ROLBK failed: %s", err);
+    memset(out, 0, sizeof(out));
+    CHECK(ibmi_store_h_chain(h, key, sizeof(key), out, sizeof(out), &ord) == IBMI_STORE_OK
+              && memcmp(out + 4, "UPDATED ", 8u) == 0,
+          "after ROLBK, row 1 must revert to UPDATED (got %.8s)", (char *)(out + 4));
+
+    /* 3. Buffered mutation + COMMIT flushes atomically and survives later ROLBK */
+    memcpy(rec + 4, "COMMITTD", 8u);
+    CHECK(ibmi_store_h_update(h, rec, sizeof(rec)) == IBMI_STORE_OK,
+          "buffered UPDATE before COMMIT");
+    CHECK(ibmi_job_commit(&job, err, sizeof(err)) == 0,
+          "COMMIT failed: %s", err);
+    CHECK(ibmi_store_h_chain(h, key, sizeof(key), out, sizeof(out), &ord) == IBMI_STORE_OK,
+          "CHAIN after COMMIT");
+    memcpy(rec + 4, "UNCOMMTD", 8u);
+    CHECK(ibmi_store_h_update(h, rec, sizeof(rec)) == IBMI_STORE_OK,
+          "buffered UPDATE after COMMIT");
+    CHECK(ibmi_job_rolbk(&job, err, sizeof(err)) == 0,
+          "second ROLBK failed: %s", err);
+    memset(out, 0, sizeof(out));
+    CHECK(ibmi_store_h_chain(h, key, sizeof(key), out, sizeof(out), &ord) == IBMI_STORE_OK
+              && memcmp(out + 4, "COMMITTD", 8u) == 0,
+          "after second ROLBK, row 1 must stay COMMITTD (got %.8s)", (char *)(out + 4));
+
+    CHECK(ibmi_job_endcmtctl(&job, err, sizeof(err)) == 0,
+          "ENDCMTCTL failed: %s", err);
+    ibmi_job_free(&job);
+    rm_rf(tmp_dir, 0);
+}
+
 int main(int argc, char **argv)
 {
     const char *ibmic_bin = "build/ibmic";
@@ -970,6 +1087,7 @@ int main(int argc, char **argv)
     test_sql_translator_unit();
     test_qtemp_local_concurrent(include_dir, cc_bin);
     test_qtemp_pg_mock();
+    test_buffered_rla_and_cmtctl();
     test_sql24_oracle_local_and_ppcrun(ibmic_bin, ppcrun_bin, include_dir, cc_bin);
 
     printf("step23_test: %d passed, %d failed\n", g_pass, g_fail);

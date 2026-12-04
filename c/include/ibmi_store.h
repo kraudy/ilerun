@@ -168,8 +168,18 @@ int ibmi_store_add_memory_dependent(IbmiStore *store,
  * child program CALL so the child can open the same file.  On resume, if the
  * child published a new generation the store reloads it; otherwise the parent's
  * cursor and buffers are preserved with zero allocations. */
-void ibmi_store_suspend(IbmiStore *store);
+IbmiStoreStatus ibmi_store_suspend(IbmiStore *store);
 IbmiStoreStatus ibmi_store_resume(IbmiStore *store, char *err, size_t err_size);
+
+/* IBM i FRCRATIO(*NONE) ODP buffering control for disk-backed mutable stores.
+ * Default is 0 (FRCRATIO(1): atomic generation publish + fsync on every op).
+ * When enabled (1), write/update/delete still validate all keys and unique
+ * constraints immediately in memory and defer atomic generation publication
+ * until ibmi_store_flush(), ibmi_store_suspend(), or ibmi_store_close().
+ * Calling ibmi_store_set_buffered(store, 0) flushes pending dirty mutations. */
+IbmiStoreStatus ibmi_store_set_buffered(IbmiStore *store, int enabled);
+IbmiStoreStatus ibmi_store_flush(IbmiStore *store, char *err, size_t err_size);
+void ibmi_store_discard_dirty(IbmiStore *store);
 
 IbmiStoreStatus ibmi_store_close(IbmiStore *store);
 

@@ -91,7 +91,7 @@ Every push runs these suites in GitHub Actions (`.github/workflows/build-and-pus
 - **23 End-to-End Compiler, Runtime, Concurrency & Security Suites (`step2..step23`)**:
   - Clean-room MIT RPGLE/SQLRPGLE/CLLE/DDS/`*SRVPGM` oracles (`step16`..`step19`, `step22`, `step23`), verified against pinned PUB400 IBM i 7.5 expected outputs.
   - **Fail-closed compiler guarantees**: unsupported constructs (`%NULLIND`, `XML-INTO`, `EXCEPT`/O-specs, `FLOAT(4|8)`, F-spec col 18 cycle/table files, dynamic/`>20` `CAT` blanks) reject at compile time with severity-30 `RNF7499` (opt-in `--allow-unsupported` for triage only); unsupported `EXEC SQL SET` rejects with `SQLCODE -104` / `SQLSTATE 42601`.
-  - **Per-job isolated `QTEMP` (`step23-test`, `step23-tsan`, `step23-pg-live`)**: each `IbmiJob` lazily provisions its own private local `/tmp/ilerun_qtemp_*` directory or unique PostgreSQL `qtemp_<pid>_<ptr>_<ns>` schema (zero process-global mutable state) with deterministic recursive removal / `DROP SCHEMA ... CASCADE` in `ibmi_job_free()`.
+  - **Per-job isolated `QTEMP` (`step23-test`, `step23-tsan`, `step23-pg-live`)**: each `IbmiJob` lazily provisions its own private local `/tmp/ilerun_qtemp_*` directory or unique PostgreSQL `qtemp_<16hex>` schema (64-bit `/dev/urandom` CSPRNG entropy, zero process-global mutable state) with deterministic recursive removal / `DROP SCHEMA ... CASCADE` in `ibmi_job_free()`.
   - **Live PostgreSQL 18 (`step21-pg-live`, `step22-pg-live`, `step23-pg-live`)**: least-privilege `ibmi_app` (`is_superuser == off`), per-RRN `pg_try_advisory_xact_lock`, RLA savepoints, `FOR UPDATE NOWAIT` (`55P03`), `DEC()` and `INSERT`/`UPDATE` Db2 decimal truncation toward zero, `CHAR(n)` trailing-blank `WHERE` equality, `ebcdic37` collation, per-job `QTEMP` isolation, and `/api/sql` `BEGIN TRANSACTION READ ONLY` fail-closed guards.
   - **Sanitizers**: ASan + UBSan + LSan (`fuzz-cleanroom-leak`, `step19..step23-leak`, incl. live PG 18) and TSan (`step6-tsan`, `step21-tsan`, `step23-tsan`).
 
@@ -105,10 +105,10 @@ Measured on Linux (`AMD Ryzen 7 5700U`, `gcc -O2`, single-threaded native `.pgm.
 
 | Workload (`make -C c bench-runtime`) | Latency | Throughput | Notes |
 | :--- | ---: | ---: | :--- |
-| Packed-Decimal `EVAL(H)` (100k iters) | `337.4 ns/iter` | **2.96 M iters/s** | 128-bit exact BCD, zero heap allocs |
-| ISO Date/Time `%DAYS`+`%MONTHS`+`%DIFF` (100k iters) | `345.5 ns/iter` | **2.89 M iters/s** | Pure C11 civil-date kernel, zero allocs |
-| Native `.pgm.so` Dispatch (`ibmi_job_call_native`, 50k) | `p50 2.86 µs` / `p99 3.84 µs` | **237.3 K calls/s** | Cached `dlopen` handle + PEP arg marshalling |
-| Local `IbmiStore` Keyed `CHAIN`+`UPDATE` (10k / 1k rows) | `830.8 µs/op` | **1.2 K ops/s** | Crash-safe atomic generation publish per update |
+| Packed-Decimal `EVAL(H)` (100k iters) | `96.5 ns/iter` | **10.37 M iters/s** | 128-bit exact BCD, zero heap allocs |
+| ISO Date/Time `%DAYS`+`%MONTHS`+`%DIFF` (100k iters) | `216.8 ns/iter` | **4.61 M iters/s** | Pure C11 civil-date kernel, zero allocs |
+| Local `IbmiStore` Keyed `CHAIN`+`UPDATE` (10k / 1k rows) | `2.45 µs/op` | **408.6 K ops/s** | `FRCRATIO(*NONE)` ODP buffering + atomic generation publish on close/commit |
+| Native `.pgm.so` Dispatch (`ibmi_job_call_native`, 50k) | `p50 3.28 µs` / `p99 4.75 µs` | **215.0 K calls/s** | Cached `dlopen` handle + PEP arg marshalling |
 
 *(These are Linux host runtime measurements for `ibmic`-compiled native programs, not IBM i hardware comparisons; reproduce locally with `make -C c bench-runtime`.)*
 

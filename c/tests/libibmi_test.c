@@ -991,6 +991,10 @@ static int test_local_lib_restore_and_persist(const char *root,
              "%s/objects/company_system/COMPANY_SYS.savf", root);
     snprintf(inv_savf, sizeof(inv_savf),
              "%s/objects/invoice/INVOICE.savf", root);
+    if (access(csys_savf, R_OK) != 0 || access(inv_savf, R_OK) != 0) {
+        printf("libibmi-test: [skip: external PUB400 SAVF fixtures not mounted; set IBMI_CORPUS_DIR]\n");
+        return 0;
+    }
     snprintf(csys_dir, sizeof(csys_dir), "%s/company_lib", tmp_root);
     snprintf(inv_dir, sizeof(inv_dir), "%s/invoice_lib", tmp_root);
 

@@ -1,7 +1,8 @@
 .DEFAULT_GOAL := all
 
 CC ?= cc
-CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Werror
+WERROR ?= -Werror
+CFLAGS ?= -O2 -std=c11 -Wall -Wextra $(WERROR)
 CPPFLAGS += -Iinclude -D_POSIX_C_SOURCE=200809L
 AR ?= ar
 ARFLAGS = rcs
@@ -582,7 +583,7 @@ cl-commands-asan: check-fast-leak tests/cl_jobs.sh
 		echo "cl-commands-asan: sanitizer diagnostic"; exit 1; fi
 
 all: $(DIS) $(LIB) $(LIBIBMI) $(IBMILIB) $(IBMITERMD) $(IBMIC) $(RUN) $(CMP) $(OBJDUMP) $(MKIMAGE) $(RECORD_STORE_LIB) \
-	$(IBMI_DSP_LIB) $(IBMIDSP) materialize-objs
+	$(RECORD_STORE_CLI) $(IBMI_DSP_LIB) $(IBMIDSP) materialize-objs
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -736,15 +737,20 @@ lib-run-leak: $(RECORD_STORE_CLI) progress-files
 		--work $(LEAK)/lib-run-accept --ibmistore $(RECORD_STORE_CLI)
 
 dspf-test: $(DSPF_TEST) $(DSPF_NATIVE) $(IBMIDSP)
-	DSPF_FIXTURE_DIR=$(CORPUS_ROOT)/c/tests/dspf $(DSPF_TEST)
-	sh tests/dspf_cli_test.sh $(IBMIDSP) $(CORPUS_ROOT)/c/tests/dspf
-	$(DSPF_NATIVE) --dir $(CORPUS_ROOT)/c/tests/dspf \
-		--recording $(CORPUS_ROOT)/runtime_dumps/2026-11-16/session3/screens-5250.jsonl \
-		--check
-	sh tests/dspf_native_render.sh $(IBMIDSP) $(CORPUS_ROOT)/c/tests/dspf
+	@if [ ! -f "$(CORPUS_ROOT)/c/tests/dspf/ORD100D.DSPF.dds" ]; then \
+		echo "dspf-test: [skip: external PUB400 DSPF fixtures not mounted; set IBMI_CORPUS_DIR]"; \
+		exit 0; \
+	fi; \
+	set -eu; \
+	DSPF_FIXTURE_DIR="$(CORPUS_ROOT)/c/tests/dspf" $(DSPF_TEST); \
+	sh tests/dspf_cli_test.sh $(IBMIDSP) "$(CORPUS_ROOT)/c/tests/dspf"; \
+	$(DSPF_NATIVE) --dir "$(CORPUS_ROOT)/c/tests/dspf" \
+		--recording "$(CORPUS_ROOT)/runtime_dumps/2026-11-16/session3/screens-5250.jsonl" \
+		--check; \
+	sh tests/dspf_native_render.sh $(IBMIDSP) "$(CORPUS_ROOT)/c/tests/dspf"; \
 	sh tests/dspf_feedback_check.sh \
-		$(CORPUS_ROOT)/runtime_dumps/2026-11-16/session3/dumps \
-		$(CORPUS_ROOT)/c/tests/dspf/native-feedback.tsv
+		"$(CORPUS_ROOT)/runtime_dumps/2026-11-16/session3/dumps" \
+		"$(CORPUS_ROOT)/c/tests/dspf/native-feedback.tsv"
 
 ibmidsp: $(IBMIDSP)
 
@@ -1420,7 +1426,8 @@ step21-leak:
 		CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
 		LDFLAGS="-fsanitize=address,undefined" \
 		$(LEAK)/step21_test $(LEAK)/ibmic
-	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 		$(LEAK)/step21_test --ibmic $(LEAK)/ibmic --include-dir include --cc "$(CC)" \
 		$(if $(IBMI_PG_CONNINFO),--pg-conninfo "$(IBMI_PG_CONNINFO)")
 
@@ -1437,7 +1444,8 @@ step21-pg-live: $(STEP21_TEST) $(IBMIC) $(IBMILIB) $(RUN)
 	@if [ -z "$(IBMI_PG_CONNINFO)" ]; then \
 		echo "step21-pg-live: IBMI_PG_CONNINFO must be set"; exit 1; \
 	fi
-	$(STEP21_TEST) --ibmic $(IBMIC) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		$(STEP21_TEST) --ibmic $(IBMIC) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
 	@set -eu; \
 	if [ -f "$(CORPUS_ROOT)/objects/company_system/COMPANY_SYS.savf" ]; then \
 		echo "step21-pg-live: verifying live ibmilib pgload on COMPANY_SYS.savf..."; \
@@ -1470,14 +1478,16 @@ step22-leak:
 		CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
 		LDFLAGS="-fsanitize=address,undefined" \
 		$(LEAK)/step22_test $(LEAK)/ibmic $(LEAK)/ibmitermd $(LEAK)/ppcrun
-	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 		$(LEAK)/step22_test --ibmic $(LEAK)/ibmic --ibmitermd $(LEAK)/ibmitermd --ppcrun $(LEAK)/ppcrun --include-dir include --cc "$(CC)" $(if $(IBMI_PG_CONNINFO),--pg-conninfo "$(IBMI_PG_CONNINFO)",)
 
 step22-pg-live: $(STEP22_TEST) $(IBMIC) $(IBMITERMD) $(RUN)
 	@if [ -z "$(IBMI_PG_CONNINFO)" ]; then \
 		echo "step22-pg-live: IBMI_PG_CONNINFO must be set"; exit 1; \
 	fi
-	$(STEP22_TEST) --ibmic $(IBMIC) --ibmitermd $(IBMITERMD) --ppcrun $(RUN) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		$(STEP22_TEST) --ibmic $(IBMIC) --ibmitermd $(IBMITERMD) --ppcrun $(RUN) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
 
 $(STEP23_TEST): tests/step23_test.c $(LIBIBMI) include/ibmi_store_ops.h \
 		include/ibmi_ile_rt.h include/ibmi_job.h include/ibmi_build.h | $(BUILD)
@@ -1494,7 +1504,8 @@ step23-leak:
 		CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
 		LDFLAGS="-fsanitize=address,undefined" \
 		$(LEAK)/step23_test $(LEAK)/ibmic $(LEAK)/ppcrun
-	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 		$(LEAK)/step23_test --ibmic $(LEAK)/ibmic --ppcrun $(LEAK)/ppcrun --include-dir include --cc "$(CC)" $(if $(IBMI_PG_CONNINFO),--pg-conninfo "$(IBMI_PG_CONNINFO)",)
 
 step23-tsan: $(IBMIC) $(RUN)
@@ -1510,7 +1521,8 @@ step23-pg-live: $(STEP23_TEST) $(IBMIC) $(RUN)
 	@if [ -z "$(IBMI_PG_CONNINFO)" ]; then \
 		echo "step23-pg-live: IBMI_PG_CONNINFO must be set"; exit 1; \
 	fi
-	$(STEP23_TEST) --ibmic $(IBMIC) --ppcrun $(RUN) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
+	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
+		$(STEP23_TEST) --ibmic $(IBMIC) --ppcrun $(RUN) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
 
 $(FUZZ_CLEANROOM): tests/fuzz_cleanroom.c $(BUILD)/obj.o $(LIBIBMI) \
 		include/ibmi_obj.h include/ibmi_savf.h include/ibmi_savf_dspf.h \

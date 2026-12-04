@@ -77,6 +77,8 @@ struct IbmiStore {
     int group_direction;
     uint8_t *group_key;
     int in_memory;
+    int buffered;
+    int dirty;
     int lf_projected;
     uint16_t lf_to_pf[IBMI_STORE_MAX_FIELDS];
     IbmiStoreLayout *mem_dependents;
@@ -2493,9 +2495,87 @@ int ibmi_store_add_memory_dependent(IbmiStore *s,
     return 0;
 }
 
-void ibmi_store_suspend(IbmiStore *s)
+IbmiStoreStatus ibmi_store_flush(IbmiStore *s, char *err, size_t err_size)
 {
-    if (!s || s->in_memory) return;
+    char local_err[256];
+    char *ebuf = (err != NULL && err_size > 0u) ? err : local_err;
+    size_t ecap = (err != NULL && err_size > 0u) ? err_size : sizeof(local_err);
+    int pub_rc;
+
+    if (ebuf != NULL && ecap > 0u) {
+        ebuf[0] = '\0';
+    }
+    if (!s || s->indeterminate) {
+        return IBMI_STORE_NOT_OPEN;
+    }
+    if (s->in_memory || !s->dirty) {
+        return IBMI_STORE_OK;
+    }
+    if (s->layout.logical) {
+        StoreIndex physical_index;
+        if (build_index(&s->physical_layout, s->records, s->deleted,
+                        s->record_count, &physical_index, ebuf, ecap)) {
+            return IBMI_STORE_IO_ERROR;
+        }
+        pub_rc = publish_snapshot(s->physical_path, &s->physical_layout,
+                                  &s->physical_info,
+                                  s->records, s->deleted, s->record_count, 0u,
+                                  &physical_index, 0, NULL, ebuf, ecap);
+        index_free(&physical_index);
+        if (pub_rc) {
+            if (pub_rc == -2) s->indeterminate = 1;
+            return IBMI_STORE_IO_ERROR;
+        }
+    } else {
+        pub_rc = publish_snapshot(s->logical_path, &s->layout,
+                                  &s->manifest_info,
+                                  s->records, s->deleted, s->record_count, 0u,
+                                  &s->index, 0, NULL, ebuf, ecap);
+        if (pub_rc) {
+            if (pub_rc == -2) s->indeterminate = 1;
+            return IBMI_STORE_IO_ERROR;
+        }
+        if (realpath(s->logical_path, s->active_path) == NULL) {
+            /* keep prior active_path if resolution fails */
+        }
+    }
+    s->dirty = 0;
+    return IBMI_STORE_OK;
+}
+
+IbmiStoreStatus ibmi_store_set_buffered(IbmiStore *s, int enabled)
+{
+    if (!s || s->indeterminate) {
+        return IBMI_STORE_NOT_OPEN;
+    }
+    if (!enabled && s->dirty && !s->in_memory) {
+        IbmiStoreStatus frc = ibmi_store_flush(s, NULL, 0u);
+        if (frc != IBMI_STORE_OK) {
+            return frc;
+        }
+    }
+    s->buffered = enabled ? 1 : 0;
+    return IBMI_STORE_OK;
+}
+
+void ibmi_store_discard_dirty(IbmiStore *s)
+{
+    if (s != NULL) {
+        s->dirty = 0;
+    }
+}
+
+IbmiStoreStatus ibmi_store_suspend(IbmiStore *s)
+{
+    if (!s || s->indeterminate) return IBMI_STORE_NOT_OPEN;
+    if (s->in_memory) return IBMI_STORE_OK;
+    if (s->dirty) {
+        IbmiStoreStatus frc = ibmi_store_flush(s, NULL, 0u);
+        if (frc != IBMI_STORE_OK) {
+            /* Fail closed: keep locks held so no child sees stale pre-mutation state. */
+            return frc;
+        }
+    }
     if (s->lock_fd >= 0) {
         close(s->lock_fd);
         s->lock_fd = -1;
@@ -2504,13 +2584,14 @@ void ibmi_store_suspend(IbmiStore *s)
         close(s->physical_lock_fd);
         s->physical_lock_fd = -1;
     }
+    return IBMI_STORE_OK;
 }
 
 IbmiStoreStatus ibmi_store_resume(IbmiStore *s, char *err, size_t err_size)
 {
     char new_active[PATH_MAX];
     int lock_rc;
-    if (!s) return IBMI_STORE_NOT_OPEN;
+    if (!s || s->indeterminate) return IBMI_STORE_NOT_OPEN;
     if (s->in_memory || s->lock_fd >= 0) return IBMI_STORE_OK;
     lock_rc = lock_store(s, err, err_size);
     if (lock_rc != 0) {
@@ -2560,6 +2641,7 @@ IbmiStoreStatus ibmi_store_resume(IbmiStore *s, char *err, size_t err_size)
     s->cursor = 0;
     s->current_valid = 0;
     s->update_eligible = 0;
+    s->dirty = 0;
     s->group_direction = 0;
     s->lock_conflict = 0;
     if (load_store_files(s, err, err_size)) {
@@ -2571,7 +2653,11 @@ IbmiStoreStatus ibmi_store_resume(IbmiStore *s, char *err, size_t err_size)
 
 IbmiStoreStatus ibmi_store_close(IbmiStore *s)
 {
+    IbmiStoreStatus rc = IBMI_STORE_OK;
     if (!s) return IBMI_STORE_NOT_OPEN;
+    if (s->dirty && !s->in_memory && !s->indeterminate) {
+        rc = ibmi_store_flush(s, NULL, 0u);
+    }
     if (s->lock_fd >= 0) close(s->lock_fd);
     if (s->physical_lock_fd >= 0) close(s->physical_lock_fd);
     free(s->records); free(s->deleted); index_free(&s->index);
@@ -2580,7 +2666,7 @@ IbmiStoreStatus ibmi_store_close(IbmiStore *s)
     manifest_info_free(&s->manifest_info);
     manifest_info_free(&s->physical_info);
     free(s);
-    return IBMI_STORE_OK;
+    return rc;
 }
 
 IbmiStoreStatus ibmi_store_verify(const char *directory, char *err, size_t cap)
@@ -3044,26 +3130,31 @@ static int persist_candidate(IbmiStore *s,uint8_t *candidate,uint8_t *candidate_
         }
         index_free(&physical_index);
     } else {
+        int defer_publish = (s->buffered && s->manifest_info.dependent_count == 0u);
         violation = dependent_unique_violation(s->logical_path, &s->layout,
                                                 &s->manifest_info, s->records,
                                                 s->deleted, s->record_count, candidate,
                                                 candidate_deleted, count);
         if (violation < 0) { index_free(idx); return -1; }
         if (view_violation || violation > 0) { index_free(idx); return 1; }
-        violation = publish_snapshot(s->logical_path,&s->layout,
-                                     &s->manifest_info,candidate,
-                                     candidate_deleted,count,0u,idx,0,
-                                     NULL,err,sizeof(err));
-        if (violation) {
-            if (violation == -2) s->indeterminate = 1;
-            index_free(idx); return -1;
+        if (!defer_publish) {
+            violation = publish_snapshot(s->logical_path,&s->layout,
+                                         &s->manifest_info,candidate,
+                                         candidate_deleted,count,0u,idx,0,
+                                         NULL,err,sizeof(err));
+            if (violation) {
+                if (violation == -2) s->indeterminate = 1;
+                index_free(idx); return -1;
+            }
         }
     }
     free(s->records); index_free(&s->index);
     s->records=candidate; s->record_count=count; s->index=*idx;
     free(s->deleted); s->deleted=candidate_deleted;
     memset(idx,0,sizeof(*idx));
-    if (!s->layout.logical) {
+    if (s->buffered && !s->layout.logical && s->manifest_info.dependent_count == 0u) {
+        s->dirty = 1;
+    } else if (!s->layout.logical) {
         if (realpath(s->logical_path, s->active_path) == NULL) {
             /* keep prior active_path if resolution fails */
         }
@@ -3313,6 +3404,32 @@ IbmiStoreStatus ibmi_store_update(IbmiStore *s,const uint8_t *record,size_t size
     if(!record||size!=s->layout.record_length) return IBMI_STORE_BAD_KEY;
     if(!record_keys_valid(&s->layout,record,1)) return IBMI_STORE_BAD_KEY;
     pf_len = store_pf_rec_len(s);
+    /* O(1) zero-alloc in-place UPDATE fast path for buffered/in-memory PFs
+     * without dependents or select/omit rules when key bytes are unchanged. */
+    if ((s->buffered || s->in_memory) && !s->layout.logical
+            && s->manifest_info.dependent_count == 0u
+            && s->mem_dependent_count == 0u
+            && s->layout.so_count == 0u
+            && s->current_ordinal < s->record_count
+            && s->index.key_size <= 4096u) {
+        int key_same = 1;
+        if (s->index.key_size > 0u) {
+            uint8_t new_key[4096];
+            row_key(&s->layout, record, new_key);
+            key_same = (memcmp(new_key,
+                               s->index.keys + (size_t)s->current_ordinal * s->index.key_size,
+                               s->index.key_size) == 0);
+        }
+        if (key_same) {
+            memcpy(s->records + (size_t)s->current_ordinal * pf_len, record, size);
+            if (!s->in_memory) {
+                s->dirty = 1;
+            }
+            place_after_current(s);
+            reset_group(s);
+            return IBMI_STORE_OK;
+        }
+    }
     bytes=(size_t)s->record_count*pf_len; candidate=smalloc(bytes);
     if(!candidate) return IBMI_STORE_IO_ERROR;
     candidate_deleted=smalloc((size_t)s->record_count);

@@ -240,6 +240,15 @@ static IbmiStoreStatus local_unlock(void *ctx)
     return c != NULL ? ibmi_store_unlock(c->store) : IBMI_STORE_NOT_OPEN;
 }
 
+static IbmiStoreStatus local_commit_tx(void *ctx)
+{
+    LocalStoreCtx *c = (LocalStoreCtx *)ctx;
+    if (c == NULL || c->store == NULL) {
+        return IBMI_STORE_NOT_OPEN;
+    }
+    return ibmi_store_flush(c->store, NULL, 0u);
+}
+
 static IbmiStoreStatus local_noop_tx(void *ctx)
 {
     LocalStoreCtx *c = (LocalStoreCtx *)ctx;
@@ -268,7 +277,7 @@ static const IbmiStoreOps local_store_ops = {
     .delete_rec   = local_delete_rec,
     .unlock       = local_unlock,
     .begin_tx     = local_noop_tx,
-    .commit_tx    = local_noop_tx,
+    .commit_tx    = local_commit_tx,
     .rollback_tx  = local_noop_tx
 };
 
@@ -338,6 +347,12 @@ IbmiStoreStatus ibmi_store_open_local_handle(const char *directory,
     if (rc != IBMI_STORE_OK) {
         return rc;
     }
+    /* Match IBM i default CRTPF FRCRATIO(*NONE) ODP buffering on mutable local
+     * handles: validate keys/unique immediately in memory and publish atomically
+     * on close, commit, or suspend instead of fsync-per-row. */
+    if (mode != IBMI_STORE_INPUT) {
+        (void)ibmi_store_set_buffered(store, 1);
+    }
     rc = ibmi_store_wrap_local(store, 1, out, err, err_size);
     if (rc != IBMI_STORE_OK) {
         (void)ibmi_store_close(store);
@@ -393,12 +408,18 @@ int ibmi_store_h_local_reload(IbmiStoreHandle *h, char *err, size_t err_size)
         return 1;
     }
     if (c->store != NULL) {
+        /* Discard buffered in-memory mutations before close so reload does not
+         * overwrite a rolled-back snapshot on disk. */
+        ibmi_store_discard_dirty(c->store);
         (void)ibmi_store_close(c->store);
         c->store = NULL;
     }
     rc = ibmi_store_open(c->dir_path, c->mode, &reopened, err, err_size);
     if (rc != IBMI_STORE_OK) {
         return -1;
+    }
+    if (c->mode != IBMI_STORE_INPUT) {
+        (void)ibmi_store_set_buffered(reopened, 1);
     }
     c->store = reopened;
     {
@@ -409,6 +430,22 @@ int ibmi_store_h_local_reload(IbmiStoreHandle *h, char *err, size_t err_size)
         }
     }
     return 0;
+}
+
+int ibmi_store_h_local_flush(IbmiStoreHandle *h, char *err, size_t err_size)
+{
+    LocalStoreCtx *c;
+    if (err != NULL && err_size > 0u) {
+        err[0] = '\0';
+    }
+    if (h == NULL || h->kind != IBMI_BACKEND_LOCAL || h->ctx == NULL) {
+        return 0;
+    }
+    c = (LocalStoreCtx *)h->ctx;
+    if (c->store == NULL) {
+        return 0;
+    }
+    return ibmi_store_flush(c->store, err, err_size) == IBMI_STORE_OK ? 0 : -1;
 }
 
 /* =========================================================================
