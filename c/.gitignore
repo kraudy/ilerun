@@ -1,0 +1,3 @@
+build/
+tests/fixtures/
+bin/mkimage

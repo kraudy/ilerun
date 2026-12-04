@@ -1,0 +1,8 @@
+# Self-contained PostgreSQL 18 image with IBM i schemas & _ibmi_meta catalog baked in.
+# Allows `docker compose pull && docker compose up -d` with zero host bind-mounts.
+FROM postgres:18-alpine
+
+LABEL org.opencontainers.image.source="https://github.com/kraudy/ilerun"
+
+COPY --chmod=0444 init-pg.sql /docker-entrypoint-initdb.d/01-init.sql
+COPY --chmod=0555 deploy/db/02-app-role.sh /docker-entrypoint-initdb.d/02-app-role.sh

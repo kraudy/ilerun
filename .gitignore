@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+*.obj
+*.o
+*.a
+*.so
+*.core
+
+# C build artifacts (keep tracked POSIX wrapper scripts in c/bin/{ppcrun,tracecmp})
+c/build/
+c/bin/mkimage
+decompile/build/
+decompile/build-asan/
+
+# Qt6 desktop client build outputs
+ui/acs5250/build/
+ui/acs5250/Makefile
+ui/acs5250/moc_*
+ui/acs5250/acs5250
+
+# Task 86: materialized raw reference tree (generated from reference/**/*.gz)
+reference-raw/
+
+# Local scratch / probe work
+.work/

@@ -1,0 +1,27 @@
+# Keep Docker build context minimal (only c/Makefile, c/include, c/src, and
+# ui/web/acs5250.html are copied by Dockerfile).
+.git/
+.agents/
+.work/
+c/build/
+c/tests/
+ui/acs5250/
+reference/
+reference-raw/
+runtime_dumps/
+objects/
+decompile/
+docs/
+tests/
+tools/
+dcl-src/
+dds/
+cfg/
+__pycache__/
+*.pyc
+*.obj
+*.obj.bak
+*.savf
+*.dot
+*.md
+*.tmp

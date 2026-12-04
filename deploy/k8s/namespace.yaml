@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ibmi-runtime
+  labels:
+    app.kubernetes.io/name: ibmi-runtime
+    app.kubernetes.io/part-of: ilerun
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

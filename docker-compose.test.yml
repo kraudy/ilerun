@@ -1,0 +1,12 @@
+# Test-only Compose override for c/tests/pg_store_test.sh.
+# Switches ibmi-runtime from hardened `runtime-prod` to the `runtime` compiler
+# image and opts into local dev auth ONLY inside the ephemeral test stack.
+services:
+  ibmi-runtime:
+    image: ${RUNTIME_TEST_IMAGE:-ilerun:test-runtime}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    environment:
+      IBMI_ALLOW_UNAUTHENTICATED_DEV: "1"

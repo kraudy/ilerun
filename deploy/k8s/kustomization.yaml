@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ibmi-runtime
+
+# Operator note:
+#   secret.example.yaml is intentionally omitted here so placeholder values are
+#   never applied to a live cluster. Create the `ibmi-runtime-pg` Secret via
+#   External Secrets Operator, Sealed Secrets, or `kubectl create secret` before
+#   rolling out the Deployment (see deploy/README.md).
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - nginx-configmap.yaml
+  - nginx-deployment.yaml
+  - nginx-service.yaml
+  - nginx-hpa.yaml
+  - nginx-pdb.yaml
+  - ingress.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+images:
+  - name: ghcr.io/kraudy/ilerun
+    newTag: prod

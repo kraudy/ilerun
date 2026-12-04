@@ -1,0 +1,13 @@
+{{- if and .Values.nginx.enabled .Values.nginx.pdb.enabled -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "ibmi-runtime.nginxFullname" . }}
+  labels:
+    {{- include "ibmi-runtime.nginxLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.nginx.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "ibmi-runtime.nginxSelectorLabels" . | nindent 6 }}
+{{- end }}

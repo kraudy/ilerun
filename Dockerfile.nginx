@@ -1,0 +1,16 @@
+# Self-contained unprivileged Nginx edge gateway for ilerun.
+# Runs as UID 101 with read-only rootfs and validates nginx.conf syntax at build time.
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+
+LABEL org.opencontainers.image.source="https://github.com/kraudy/ilerun"
+
+COPY --chmod=0444 deploy/nginx/nginx.conf /etc/nginx/nginx.conf
+
+# Syntax-check the bundled configuration offline during build (BuildKit
+# /dev/stderr & /dev/stdout pipes are root-owned; clean temp dirs and drop back
+# to unprivileged UID 101 immediately afterward).
+USER root
+RUN nginx -t && rm -rf /tmp/*
+USER 101
+
+EXPOSE 8080 5250 2323

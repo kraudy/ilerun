@@ -1,0 +1,8 @@
+     A                                      DSPSIZ(24 80 *DS3)
+     A                                      INDARA
+     A          R CTL01
+     A                                  1  2'SAMPLE-1'
+     A            SEARCH        10A  B  2 23CHECK(LC)
+     A                                  3  4'Enter search key, press Enter.'
+     A          R KEY01
+     A                                 23  3'F3=Exit'

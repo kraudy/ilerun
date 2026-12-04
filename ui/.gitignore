@@ -1,0 +1,9 @@
+acs5250/build/
+*.o
+*.moc
+moc_*
+qrc_*
+Makefile
+!Makefile
+/acs5250/Makefile
+/acs5250/tests/Makefile

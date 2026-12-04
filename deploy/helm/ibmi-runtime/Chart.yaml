@@ -1,0 +1,16 @@
+apiVersion: v2
+name: ibmi-runtime
+description: Stateless cloud-native IBM i ILE runtime (ibmitermd + libibmi + PostgreSQL backend)
+type: application
+version: 0.1.0
+appVersion: "0.4.0"
+keywords:
+  - ibmi
+  - ile
+  - 5250
+  - tn5250
+  - powerpc-as
+  - postgresql
+home: https://github.com/kraudy/ilerun
+sources:
+  - https://github.com/kraudy/ilerun

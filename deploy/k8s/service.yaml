@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ibmi-runtime
+  namespace: ibmi-runtime
+  labels:
+    app.kubernetes.io/name: ibmi-runtime
+    app.kubernetes.io/component: runtime
+    app.kubernetes.io/part-of: ilerun
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ibmi-runtime
+    app.kubernetes.io/component: runtime
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: ndjson
+      port: 5250
+      targetPort: ndjson
+      protocol: TCP
+    - name: tn5250
+      port: 2323
+      targetPort: tn5250
+      protocol: TCP

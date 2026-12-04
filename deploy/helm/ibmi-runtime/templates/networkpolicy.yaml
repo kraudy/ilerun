@@ -1,0 +1,73 @@
+{{- if .Values.networkPolicy.enabled -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ibmi-runtime.fullname" . }}
+  labels:
+    {{- include "ibmi-runtime.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ibmi-runtime.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.ports.http }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.ndjson }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.tn5250 }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+{{- if .Values.nginx.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ibmi-runtime.nginxFullname" . }}
+  labels:
+    {{- include "ibmi-runtime.nginxLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ibmi-runtime.nginxSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.nginx.service.ports.http }}
+        - protocol: TCP
+          port: {{ .Values.nginx.service.ports.ndjson }}
+        - protocol: TCP
+          port: {{ .Values.nginx.service.ports.tn5250 }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "ibmi-runtime.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.ports.http }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.ndjson }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.tn5250 }}
+{{- end }}
+{{- end }}

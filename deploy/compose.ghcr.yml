@@ -1,0 +1,105 @@
+# Self-contained GHCR pull-only Compose stack (matches kraudyApps/appInstall pattern).
+#
+# Zero repo clone or host bind-mounts required on the server:
+#   docker compose -f deploy/compose.ghcr.yml pull
+#   docker compose -f deploy/compose.ghcr.yml up -d
+#   # Scale stateless runtime replicas independently of Nginx:
+#   docker compose -f deploy/compose.ghcr.yml up -d --scale ibmi-runtime=3
+#
+# Compatible with kraudyApps/appInstall (`omarchy/setup-app.sh`, `app-backup.sh`,
+# `app-deploy.sh`, and `systemd-journald`). Override IBMI_HTTP_PORT on servers
+# where :8080 is already used by another app (e.g., IBMI_HTTP_PORT=8088).
+
+name: ${APP:-ibmi}
+
+x-logging: &logging
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
+services:
+  db:
+    image: ghcr.io/kraudy/ilerun-db:latest
+    pull_policy: missing
+    container_name: ${DB_CONTAINER:-ibmi-db}
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_DB: ${DB_NAME:-ibmi}
+      POSTGRES_USER: ${DB_USER:-ibmi}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-ibmi}
+      DB_APP_USER: ${DB_APP_USER:-ibmi_app}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:-ibmi_app}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-ibmi} -d ${DB_NAME:-ibmi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    stop_grace_period: 90s
+
+  ibmi-runtime:
+    image: ${RUNTIME_IMAGE:-ghcr.io/kraudy/ilerun:prod}
+    pull_policy: missing
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      IBMI_PG_CONNINFO: "host=db port=5432 dbname=${DB_NAME:-ibmi} user=${DB_APP_USER:-ibmi_app} password=${DB_APP_PASSWORD:-ibmi_app} sslmode=${DB_SSLMODE:-disable}"
+      IBMI_API_TOKEN: "${IBMI_API_TOKEN:-}"
+      IBMI_PG_SCHEMA: "${IBMI_PG_SCHEMA:-company}"
+      IBMI_CURLIB: "${IBMI_CURLIB:-COMPANY}"
+    expose:
+      - "8080"
+      - "5250"
+      - "2323"
+    volumes:
+      - ibmi_work:/opt/ibmi/work
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "grep -Eq ':1482 [0-9A-F:]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && grep -Eq ':0913 [0-9A-F:]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && grep -Eq ':1F90 [0-9A-F:]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 15s
+
+  nginx:
+    image: ghcr.io/kraudy/ilerun-nginx:latest
+    pull_policy: missing
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      ibmi-runtime:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${IBMI_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${IBMI_NDJSON_PORT:-5250}:5250"
+      - "127.0.0.1:${IBMI_TN5250_PORT:-2323}:2323"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/nginx-healthz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 15s
+
+volumes:
+  postgres_data:
+  ibmi_work:

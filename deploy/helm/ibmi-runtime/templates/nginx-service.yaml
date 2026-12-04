@@ -1,0 +1,29 @@
+{{- if .Values.nginx.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ibmi-runtime.nginxFullname" . }}
+  labels:
+    {{- include "ibmi-runtime.nginxLabels" . | nindent 4 }}
+  {{- with .Values.nginx.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.nginx.service.type }}
+  selector:
+    {{- include "ibmi-runtime.nginxSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.nginx.service.ports.http }}
+      targetPort: http
+      protocol: TCP
+    - name: ndjson
+      port: {{ .Values.nginx.service.ports.ndjson }}
+      targetPort: ndjson
+      protocol: TCP
+    - name: tn5250
+      port: {{ .Values.nginx.service.ports.tn5250 }}
+      targetPort: tn5250
+      protocol: TCP
+{{- end }}

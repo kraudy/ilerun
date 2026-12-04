@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ibmi-runtime-config
+  namespace: ibmi-runtime
+  labels:
+    app.kubernetes.io/name: ibmi-runtime
+    app.kubernetes.io/component: runtime
+    app.kubernetes.io/part-of: ilerun
+data:
+  IBMI_PG_SCHEMA: "company"
+  # Empty by default for pure stateless PostgreSQL mode; populate with
+  # "LIB=/opt/ibmi/objects/..." entries when mounting a read-only objects PVC.
+  IBMI_LIBL: ""
+  IBMI_USER: "IBMIUSER"
+  IBMI_CURLIB: "COMPANY"

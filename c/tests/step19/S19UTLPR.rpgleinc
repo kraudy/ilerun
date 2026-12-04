@@ -1,0 +1,36 @@
+**free
+// Clean-room MIT-licensed prototype copybook for Step 19 S19UTL *SRVPGM.
+// Financial & batch-scheduling utility procedures authored from scratch.
+
+dcl-ds S19Tax_t qualified template;
+  netAmt   packed(11:2);
+  taxAmt   packed(11:2);
+  grossAmt packed(11:2);
+end-ds;
+
+dcl-ds S19Bucket_t qualified template;
+  amt      packed(9:2);
+end-ds;
+
+dcl-pr S19_computeTax ind;
+  base     packed(11:2) const;
+  ratePct  packed(5:2)  const;
+  outBreak likeds(S19Tax_t);
+end-pr;
+
+dcl-pr S19_addWorkDays ind;
+  startIso char(10) const;
+  nDays    int(10)  const;
+  outDate  date;
+end-pr;
+
+dcl-pr S19_sumBuckets packed(11:2);
+  vals     likeds(S19Bucket_t) dim(6) const;
+  cap      packed(9:2) const;
+  clipped  int(10);
+end-pr;
+
+dcl-pr S19_formatTag varchar(32);
+  prefix   varchar(16) const;
+  seq      int(10)     const;
+end-pr;

@@ -1,0 +1,533 @@
+{
+  "files": [
+    {
+      "kind": "obj",
+      "path": "addnum.obj",
+      "sha256": "d5b0123bb6ea5161ed4b614a9c7044441e77009b9b145249c04b2b78f33506c3"
+    },
+    {
+      "kind": "obj",
+      "path": "art200.obj",
+      "sha256": "925e8b7cb4f0cf6a36bf4d94befe8f5630e86d9ad5d644a9e648620de571878e"
+    },
+    {
+      "kind": "obj",
+      "path": "btir.obj",
+      "sha256": "ce4e672561b1ffda85d4126f8910c5cab5ff0567a5f046696edb4bbf5c8fa222"
+    },
+    {
+      "kind": "obj",
+      "path": "dclmod.obj",
+      "sha256": "222d2dcdba7fc86334c0c924060933f86d6157179c645bf7f9935542f2cc3a54"
+    },
+    {
+      "kind": "obj",
+      "path": "dclmod_srv.obj",
+      "sha256": "7ebe8444d373dd5ad3355438b7d19a7e55186d1f4031827559e5b2eb84579a14"
+    },
+    {
+      "kind": "obj",
+      "path": "dcltst.obj",
+      "sha256": "0a6420262790839f8e078d9a30d905894ed2719830ec5e0788f13c1e4f453f48"
+    },
+    {
+      "kind": "obj",
+      "path": "h2nsrv.obj",
+      "sha256": "798dc288e20e3fffe40dd1cbbb756612556ba0faec84c5ffc866c413b259bfe1"
+    },
+    {
+      "kind": "obj",
+      "path": "hello2nent.obj",
+      "sha256": "947359e5d1f51e9677480a823bc8511f97c3c35b1bcabd5902554bd7bef7aa05"
+    },
+    {
+      "kind": "obj",
+      "path": "hola.obj",
+      "sha256": "023fd7a2523092d8229b597b701809802e820029c7efff4b490918da6e6e41cd"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ADDART.obj",
+      "sha256": "a5ef52de00d598c30693efb741cfa3ef4ec20ea5eac1106857c0bbcf85d416f9"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ADDNUM.obj",
+      "sha256": "509e309983acecaa1aee0b6f31d35013de4e074974b02d5b8192585147604e8f"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ART201.obj",
+      "sha256": "2a7a4a947c4f8d31b360a9e7be63777dc779e0306338f78d4279c462a63591b6"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ART202.obj",
+      "sha256": "fc531fbff6c79e9f2183fcfa98b3be5406c93f910c4376cb65e1f6152135a511"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ART801.obj",
+      "sha256": "d21bf36f898cf67c3b2d422a0835e4ff9f86cf716195c9c222fe3c778286bc9f"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/COU200.obj",
+      "sha256": "07c26f6795a9c5ffceeadb050bbf564de96feb4f4383755d05a941a0d849bf40"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/FARTICLE.obj",
+      "sha256": "8d259407f4e36fd0f428ec44f779297b44ab1884f1e79e72f5e46d540b55e706"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/FCUSTOMER.obj",
+      "sha256": "0b946e87527c883005db0445faba96cbc49065a0eb57b30a7b4680301587825a"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/FFAMILLY.obj",
+      "sha256": "1dcd8f81709e249536b8f1c86b260f45047f3add51ec9e68279ea5ed6725a414"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/FPROVIDER.obj",
+      "sha256": "798d557829485572099ecf9cb7ff3a75268c344609618ed629893893a18764cb"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/FVAT.obj",
+      "sha256": "2179aae34c00b23c6408b8af0b32169386f08ff37cc3b4364d342cbfbc394c9c"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/LOG100.obj",
+      "sha256": "1734c977eb23b8f7c9e58668b3794beecf7e43f41db02607ab9dca0bfadb79ec"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/OPM.obj",
+      "sha256": "ab6dec5a0c55053b7d68254273c5d4797d382e65d65e127e9083ecfc51ad9454"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD100.obj",
+      "sha256": "d71d278b5922dcbe05da80923b7e4067eef697ee8b675439a1a473c489e86ac0"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD100C.obj",
+      "sha256": "f29302433aa97d6ba0e75b409634542688baa0eb46daebc9593b30f9e2b966f8"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD100C2.obj",
+      "sha256": "9d32d83c5791f29ebfcd4fd69438cc85227083d581d65098342d3e3813d01aaf"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD101.obj",
+      "sha256": "6e21b6cc3db5100e00372372c6b1e692a28a4b8c9364a68b613a9a3fc9cca666"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD201.obj",
+      "sha256": "ac4d16417d45acdb2b8b31da8c6db002fdc67cc6114950f34c01b1bb0902a072"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD202.obj",
+      "sha256": "1c176ec3168eda1d0ece53f452f83d681ff660fbef71f7ee418ab74c0d6a6ddf"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD500C.obj",
+      "sha256": "f1957ac7cbccc8012675419d4ff9f621b96580999713b586f66a3a28f7599561"
+    },
+    {
+      "kind": "obj",
+      "path": "objects/mcontobi/ORD900.obj",
+      "sha256": "a1eac1c69ff667887bd3a05b4cf43792b2fa7e9673fbbf18b98cc55a96d42370"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ADDART.savf",
+      "savf": "ADDART",
+      "sha256": "9ae70b8e7181d1f8bd6c46729a34ea6247e373226cd6cb2d9bddcba40928de8d"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ADDNUM.savf",
+      "savf": "ADDNUM",
+      "sha256": "b5abaed66a1cc0e45f783f4e0cb1b81a6e28ad704926001e85cd0f8ac09fa310"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ART201.savf",
+      "savf": "ART201",
+      "sha256": "462387fee802545772fdb147782d7eda363329b986e15b531a2d1001e91d912f"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ART202.savf",
+      "savf": "ART202",
+      "sha256": "e79c926b040007494b5f26a402747835bf2548d150bfd2f9751fa3fcfe398d99"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ART801.savf",
+      "savf": "ART801",
+      "sha256": "78de09352bda9c16fbb803a3fa642b7e143a72324e759e128b13ef4c256dc305"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_COU200.savf",
+      "savf": "COU200",
+      "sha256": "74ba8951bcc958305cab569db3e2d66bdbf7af35d199346e63a7b0f5039167c5"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_FARTICLE.savf",
+      "savf": "FARTICLE",
+      "sha256": "7bde008f7e2624e4ec9cdd1876c6e65ef1a1a35ec93f9f4876119a3a04ff68ea"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_FCUSTOMER.savf",
+      "savf": "FCUSTOMER",
+      "sha256": "935cf72a2965c5c85c6b5fbb83bbf9763f62a97816a2bf814e3e268338093386"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_FFAMILLY.savf",
+      "savf": "FFAMILLY",
+      "sha256": "5a73269dec23d22f04f38b0058d682b956a84372a1160b0d7a0bca034273fc8c"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_FPROVIDER.savf",
+      "savf": "FPROVIDER",
+      "sha256": "a4eaf6309b887752fc0fd1c8492096dde5bb5c79b045e40359ebe72a3fc1479b"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_FVAT.savf",
+      "savf": "FVAT",
+      "sha256": "f43509f72f41f3d302228673956fda2857d34c49f6022803822ce8cda89bfc07"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_LOG100.savf",
+      "savf": "LOG100",
+      "sha256": "a82c32c531ac187ff8b637a23e57e390dd24eb1f4e5e961523d431bbdea3d13e"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_OPM.savf",
+      "savf": "OPM",
+      "sha256": "545f6ff4f5b12af4af32cd35cb8098c8b067a57d640737fd3efedec86bd5e684"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD100.savf",
+      "savf": "ORD100",
+      "sha256": "dba22dc9349c4d3e3aa031d8f015d3a58028ba7d7598a72077f01498983970ab"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD100C.savf",
+      "savf": "ORD100C",
+      "sha256": "ee9258cf5f0e148ad4886157d8baef1fd5fb5a4115d5fc0674abc398a9cc56a4"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD100C2.savf",
+      "savf": "ORD100C2",
+      "sha256": "4cc07df67e93b9cc37008799ccb9f16deaa0aae2ec25f3632cec34bf57d7ab15"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD101.savf",
+      "savf": "ORD101",
+      "sha256": "ed242557c093c6cd17b25dfd6992d91a480ce78cbfa661f5b7f192d4391d979d"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD201.savf",
+      "savf": "ORD201",
+      "sha256": "30cb961dac9e070a43bab9d029459954d1c96af87d5423ae15288fce11a476d9"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD202.savf",
+      "savf": "ORD202",
+      "sha256": "d87ebd51666f10332db9f9be0e06ba074d0de0106c2a17f26e816827503e8ee3"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD500C.savf",
+      "savf": "ORD500C",
+      "sha256": "eac58f15d538d4aea3ad8b6faba512e741c84a787e18d5709e33bbb7d37d6487"
+    },
+    {
+      "kind": "savf",
+      "path": "objects/mcontobi/ROBKRAUDY2_ORD900.savf",
+      "savf": "ORD900",
+      "sha256": "2471df374064f3ab6be33ddeff930beb164c5a101acf478103e6b6cef78c21e3"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-01/ARTPSETL.obj",
+      "sha256": "6cac8d8699dc510a4eca5d872f311755fb035f6c29f70dfbd6752be21e35a7ca"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-01/ROBKRAUDY2_ARTPSETL.savf",
+      "savf": "ARTPSETL",
+      "sha256": "fff76c740896530351613f5cf13d89b959b6ea76d21191312859dfcfec60b180"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-01/artind/ARTIND.obj",
+      "sha256": "f60ce448c406c81541b199eab83596997f3b8f19d25a45369d402aa51d75dfb2"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-01/artind/ROBKRAUDY2_ARTIND.savf",
+      "savf": "ARTIND",
+      "sha256": "972b5d7adc0a22c4ea8a7bdc2466531ffb2669ae61c24175a9f9b50d6df553bb"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-01/artzon4/ARTZON4.obj",
+      "sha256": "4c5265890606efc0f759fd6e3cd745e6724758f2986e8d7d74d8b3919f0cafb4"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-01/artzon4/ROBKRAUDY2_ARTZON4.savf",
+      "savf": "ARTZON4",
+      "sha256": "cb4ef81b092a5fdec61076df64cb803354c29cbc16351d76a777eb8c7fdc85d8"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-01/artzone/ARTZONE.obj",
+      "sha256": "70e74b38342b57cb4ba57c9505ec8ce7468e788d3a1e6b07d9aef41c33d62237"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-01/artzone/ROBKRAUDY2_ARTZONE.savf",
+      "savf": "ARTZONE",
+      "sha256": "976c9860fab7afb88c4bc22b815075919783f640a839146cd08550343b80f789"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-01/artzonen/ARTZONEN.obj",
+      "sha256": "764d36c0d0ee55203b3da8f55d79cc9784db88effa351ce74f2da58c5636d912"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-01/artzonen/ROBKRAUDY2_ARTZONEN.savf",
+      "savf": "ARTZONEN",
+      "sha256": "9a0fa92186595fe6ba2c01e6e200456229dabdeed6ed6d1a83212ee287c34877"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artptr/ARTPTR.obj",
+      "sha256": "60cb36982e4cef6d6e79e34e7f1fd4755eabd82c5adf5a61d98b098a544ed110"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artptr/ROBKRAUDY2_ARTPTR.savf",
+      "savf": "ARTPTR",
+      "sha256": "c2e1c4ca5df592650f801b983f43693a7bcb465cb8615c2b02852a930d558d60"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp/ARTSTP.obj",
+      "sha256": "439a2e83a38196ef3ea85372ef1134ad817b05c34b9736ac4aac57e5537a1ac1"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp/ARTSTR.obj",
+      "sha256": "8044a200a4bfa56ff6a4aa988f00154433328543de211acdde0cb9cdc53db298"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp/ROBKRAUDY2_ARTSTP.savf",
+      "savf": "ARTSTP",
+      "sha256": "e54534317c7c7bb4ed9fbeb25909a0ede2c405ff6bd9f9162ff242fd07c92c53"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp/ROBKRAUDY2_ARTSTR.savf",
+      "savf": "ARTSTR",
+      "sha256": "e9ea1841f0a17299d5b60c52e58e6676a73666dcd2e254220c05ff8c24eb2d82"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp2/ADDNUMM.obj",
+      "sha256": "8618e577763bdaafe10b6087f9ff13364ad0f94ebc4a350e67ab66458826912c"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp2/ARTSTP2.obj",
+      "sha256": "ede02cb98e91f903655c501b85d14a596e71559898f8a9cbe359f57b41ff388d"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp2/ROBKRAUDY2_ADDNUMM.savf",
+      "savf": "ADDNUMM",
+      "sha256": "7134285f065a94208b382a14e26e6ede1be0fca0c5a0eea339da6fa6d4f875d2"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp2/ROBKRAUDY2_ARTSTP2.savf",
+      "savf": "ARTSTP2",
+      "sha256": "c1062ba8130dfec1dc25c46b0a121bc3539d2a0a66ea661ea6d30421be0b2f9f"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp3/ADDNUMX.obj",
+      "sha256": "6ff8bb632c623caf3d039f3834e615c4b449806ea0c762a71cee24b308666e7e"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp3/ROBKRAUDY2_ADDNUMX.savf",
+      "savf": "ADDNUMX",
+      "sha256": "806cba64120c562f936c93418245fb38b945c874843ec4b993a8c5962cede132"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp4/ORD900X.obj",
+      "sha256": "acb50e1912b7f21e3a60288c75d376d1a98d1f38dddf7b46ce47895eb7d46c0a"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp4/ROBKRAUDY2_ORD900X.savf",
+      "savf": "ORD900X",
+      "sha256": "d795a06e50c0665745b39189ecc0f5023ee0af529b2da6e84209e0c109980c95"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-02/artstp5/ORD900Y.obj",
+      "sha256": "dc5cfe434b8cfd9d28e6cf7f3e64e1d81f36d4281c680525492a1df46ae8bc4e"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-02/artstp5/ROBKRAUDY2_ORD900Y.savf",
+      "savf": "ORD900Y",
+      "sha256": "e9d0dda016c34dbca652f5b3eafce1502c1c28f5e88108ac73351757afa12d40"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-07/log100y/LOG100Y.obj",
+      "sha256": "dfadf13bca808146c83aa220748585cb8a92bdb362c0025415f434006a67161f"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-07/log100y/ROBKRAUDY2_LOG100Y.savf",
+      "savf": "LOG100Y",
+      "sha256": "1063cfbd32d5bb257d5fa352001ad9237009eccd8ccd4d2aea16ede4e27e7b39"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-08/addarty/ADDARTY.obj",
+      "sha256": "8e867b3b8bcd8ac87e3671cd40a24cdb93750f0f1d7c7a68c71c25df2f91bd99"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-08/addarty/ROBKRAUDY2_ADDARTY.savf",
+      "savf": "ADDARTY",
+      "sha256": "2a7577cb26f2a7c68104b7d7a115764aa72860ce772009bd47afc05dd481ed56"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-08/art201y/ART201Y.obj",
+      "sha256": "183bf31098accb2dee8cdaff5909c4613a2d745ed27dda0ed7c9ffe6e243c71e"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-08/art201y/ROBKRAUDY2_ART201Y.savf",
+      "savf": "ART201Y",
+      "sha256": "70f876f1bd3b2526b1a52140867cb63324b8c2076d30bbfd0ec2cc43da0fea22"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-08/log100y-v3/LOG100Y.obj",
+      "sha256": "8832f1aded8584f81cafbe2238056bb8f29c29a15c9e5da62a3ed64b78f12992"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-08/log100y-v3/ROBKRAUDY2_LOG100Y.savf",
+      "savf": "LOG100Y",
+      "sha256": "c28e83d896fefef4c1be91e750939213cc5b0cbaacc9b1947e5980a6316e0e02"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-08/ord100y/ORD100Y.obj",
+      "sha256": "3fc21fffd3470ef8d739476d57614911d5dd2266ab4f2e444bc36506b9ecfa96"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-08/ord100y/ROBKRAUDY2_ORD100Y.savf",
+      "savf": "ORD100Y",
+      "sha256": "09da7d2beb187c6612024508d0e291e1c85ed32a2bb6421c2af0482a900059c2"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-08/ord101y/ORD101Y.obj",
+      "sha256": "91ca7c808ecd80b1ea6057cb44c3b84f6daf62d26fbe26a670b2273d703403fb"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-08/ord101y/ROBKRAUDY2_ORD101Y.savf",
+      "savf": "ORD101Y",
+      "sha256": "9660b39b7de5196cd427be9d48119adafd42f35d7b2441f5830c4a82d59b83f8"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-09/art201y/ART201Y.obj",
+      "sha256": "76c2e9b7f0f2b4b4c2710b58e5441eda36d721a9078840e1e6eb4f96b5479060"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-09/art201y/ROBKRAUDY2_ART201Y.savf",
+      "savf": "ART201Y",
+      "sha256": "8d0944bf87ff686a63dd37a12b70c5d40dd08b1f63d5265a2b4c717720265405"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-09/ord101y/ORD101Y.obj",
+      "sha256": "7a44e599e2bb086c5e0b8b958558ee447b03b284448285e7d0b2758279df7b4d"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-09/ord101y/ROBKRAUDY2_ORD101Y.savf",
+      "savf": "ORD101Y",
+      "sha256": "a2e79f5514715a08f673471d54bafb23f1a800a41b0e9f8e98b13febcd4c971b"
+    },
+    {
+      "kind": "obj",
+      "path": "runtime_dumps/2026-11-09/ord202y/ORD202Y.obj",
+      "sha256": "8896c5e8c9a7b4a7fe380698bda96c8fdc5aaf24356bd5fea1b56b29e63bc97a"
+    },
+    {
+      "kind": "savf",
+      "path": "runtime_dumps/2026-11-09/ord202y/ROBKRAUDY2_ORD202Y.savf",
+      "savf": "ORD202Y",
+      "sha256": "fdeeaa36767f90a59255c40b75d80db2c0a284a3a063ff7b2c5a23870b4e8562"
+    },
+    {
+      "kind": "obj",
+      "path": "srv_base36.obj",
+      "sha256": "f57b62b3a75e14bcadc3e3118a277d9a2ccf7305c19e9721f4423c9745d050e3"
+    },
+    {
+      "kind": "obj",
+      "path": "srv_base36_mod.obj",
+      "sha256": "0f91f684814523aff33c7cb110f660fe45f0f0e954dd616e5cbd84092d51159c"
+    }
+  ],
+  "schema_version": 1
+}

@@ -1,0 +1,259 @@
+ADDART loaded-image and initial-state provenance
+=============================================
+
+Object  objects/mcontobi/ADDART.obj  sha256 a5ef52de00d598c30693efb741cfa3ef4ec20ea5eac1106857c0bbcf85d416f9
+Setup   reference/ADDART/setup.json  sha256 e101d7b19ea3af92c1df52fb13cc12960d1500387c3eb7e24ff7ba614bcd08f7 (object binding a5ef52de00d598c30693efb741cfa3ef4ec20ea5eac1106857c0bbcf85d416f9)
+Engine  715e57ae1e6465d5f962f803fb16440a6e98bb35 (tools/export_setup.py)
+Memory  4194304 bytes, sha256 a7b123e441da95af4ebd5394c45aa79d11a1fd5184c28dd7a5fe898a4155da2c
+
+Bytes at or after 0x100000 (and the object bytes rewritten
+by relocations or activation writes) are listed below.  All
+other memory is the object file copied at offset 0.
+
+1. Synthetic runtime regions and non-.obj segments
+-------------------------------------------------
+       start   length  provenance               source
+0x0000000000100000     4096  runtime-synthetic        toc
+0x0000000000110000      256  runtime-synthetic        activation-descriptor
+0x0000000000120000      256  runtime-synthetic        init-descriptor-table
+0x0000000000140000     4096  runtime-synthetic        import-descriptors
+0x0000000000148000     4096  runtime-synthetic        data-pool
+0x0000000000150000     4096  runtime-synthetic        import-stubs
+0x0000000000110000      832  object-module-constants  ADDART.obj module constants
+0x00000000000072f0       16  activation-reference     ibmi_activation.known_static
+0x0000000000007254        1  activation-reference     ibmi_activation.known_static
+0x0000000000007255        1  activation-reference     ibmi_activation.known_static
+0x0000000000007256        1  activation-reference     ibmi_activation.known_static
+0x0000000000007257        1  activation-reference     ibmi_activation.known_static
+0x0000000000007258        1  activation-reference     ibmi_activation.known_static
+0x0000000000007259        6  activation-reference     ibmi_activation.known_static
+0x000000000000725f        1  activation-reference     ibmi_activation.known_static
+0x0000000000007300       16  activation-reference     ibmi_activation.known_static
+0x0000000000007260        1  activation-reference     ibmi_activation.known_static
+0x0000000000007261        1  activation-reference     ibmi_activation.known_static
+0x0000000000007262        1  activation-reference     ibmi_activation.known_static
+0x0000000000007264        4  activation-reference     ibmi_activation.known_static
+0x0000000000007310       16  activation-reference     ibmi_activation.known_static
+0x0000000000007268        4  activation-reference     ibmi_activation.known_static
+0x000000000000726c        4  activation-reference     ibmi_activation.known_static
+0x0000000000007270        4  activation-reference     ibmi_activation.known_static
+0x0000000000007274        8  activation-reference     ibmi_activation.known_static
+0x0000000000007a00      429  activation-reference     ibmi_activation.known_static
+0x0000000000007cc0      288  activation-reference     ibmi_activation.known_static
+0x0000000000007490      128  activation-reference     ibmi_activation.known_static
+0x0000000000007de0      304  activation-reference     ibmi_activation.known_static
+0x00000000000075e0       64  activation-reference     ibmi_activation.known_static
+0x0000000000007320       16  activation-reference     ibmi_activation.known_static
+0x0000000000007330       16  activation-reference     ibmi_activation.known_static
+0x0000000000007340       16  activation-reference     ibmi_activation.known_static
+0x000000000000727c        4  activation-reference     ibmi_activation.known_static
+0x0000000000007280        4  activation-reference     ibmi_activation.known_static
+0x0000000000007284        4  activation-reference     ibmi_activation.known_static
+0x0000000000007288        4  activation-reference     ibmi_activation.known_static
+0x000000000000728c        4  activation-reference     ibmi_activation.known_static
+0x0000000000007290        4  activation-reference     ibmi_activation.known_static
+0x0000000000007350       16  activation-reference     ibmi_activation.known_static
+0x0000000000007360       16  activation-reference     ibmi_activation.known_static
+0x0000000000007370       16  activation-reference     ibmi_activation.known_static
+0x0000000000007620       32  activation-reference     ibmi_activation.known_static
+0x0000000000007640       32  activation-reference     ibmi_activation.known_static
+0x0000000000007660       32  activation-reference     ibmi_activation.known_static
+0x0000000000007294        1  activation-reference     ibmi_activation.known_static
+0x0000000000007295        1  activation-reference     ibmi_activation.known_static
+0x0000000000007296        1  activation-reference     ibmi_activation.known_static
+0x0000000000007298        5  activation-reference     ibmi_activation.known_static
+0x00000000000072a0        8  activation-reference     ibmi_activation.known_static
+0x0000000000007680       30  activation-reference     ibmi_activation.known_static
+0x0000000000007380       16  activation-reference     ibmi_activation.known_static
+0x0000000000007390       16  activation-reference     ibmi_activation.known_static
+0x00000000000073a0       16  activation-reference     ibmi_activation.known_static
+0x00000000000073b0       16  activation-reference     ibmi_activation.known_static
+0x00000000000073c0       16  activation-reference     ibmi_activation.known_static
+0x00000000000073d0       16  activation-reference     ibmi_activation.known_static
+0x00000000000073e0       16  activation-reference     ibmi_activation.known_static
+0x00000000000076a0       72  activation-reference     ibmi_activation.known_static
+0x00000000000072a8        4  activation-reference     ibmi_activation.known_static
+0x00000000000072ac        4  activation-reference     ibmi_activation.known_static
+0x00000000000072b0       10  activation-reference     ibmi_activation.known_static
+0x00000000000072c0       10  activation-reference     ibmi_activation.known_static
+0x00000000000072d0        8  activation-reference     ibmi_activation.known_static
+0x0000000000007200        4  activation-reference     ibmi_activation.known_static
+0x00000000000072d8        1  activation-reference     ibmi_activation.known_static
+0x00000000000072e0        4  activation-reference     ibmi_activation.known_static
+0x00000000000072e4        4  activation-reference     ibmi_activation.known_static
+0x00000000000072e8        1  activation-reference     ibmi_activation.known_static
+0x0000000000007214        4  activation-reference     ibmi_activation.known_static
+0x0000000000007450       16  activation-reference     ibmi_activation.known_static
+0x00000000000072e9        1  activation-reference     ibmi_activation.known_static
+0x0000000000300000      256  runtime-synthetic        pep-argument
+0x0000000000320000     4096  runtime-synthetic        init-space
+0x0000000000188025        1  runtime-synthetic        other non-zero image bytes
+
+Runtime region policy (tools/export_setup.py, from the
+reference engine):
+  0x0000000000100000 +0x1000  toc
+  0x0000000000110000 +0x100  activation-descriptor
+  0x0000000000120000 +0x100  init-descriptor-table
+  0x0000000000140000 +0x1000  import-descriptors
+  0x0000000000148000 +0x1000  data-pool
+  0x0000000000150000 +0x1000  import-stubs
+  Init space: 0x0000000000320000 +0x1000 (runtime-synthetic; all zero bytes, not marked unknown)
+  PEP argument block: 0x0000000000300000 +0x100 (runtime-synthetic)
+
+Object module constants: copied from ADDART.obj file 0x7200..0x7540 to the
+activation-descriptor address (0x110000); these module_constant_pointers are
+rewritten to their resolved file offsets first:
+  +0x010 -> 0x3450
+  +0x018 -> 0x33d0
+  +0x028 -> 0x3550
+  +0x030 -> 0x33d0
+  +0x040 -> 0x35f0
+  +0x048 -> 0x33d0
+  +0x058 -> 0x380c
+  +0x060 -> 0x33d0
+  +0x070 -> 0x33d0
+  +0x078 -> 0x38c4
+  +0x080 -> 0x33d0
+  +0x090 -> 0x3b7c
+  +0x098 -> 0x33d0
+  +0x238 -> 0x36c0
+  +0x240 -> 0x33d0
+  +0x250 -> 0x3f2c
+  +0x258 -> 0x33d0
+  +0x268 -> 0x3f70
+  +0x270 -> 0x33d0
+
+2. Object bytes rewritten by loader relocations
+-----------------------------------------------
+relocate_static_pointers (ibmi_obj.py:1733-1792): every
+8-byte static word whose page+offset names a mapped page
+is rewritten to base+page_base+offset and tagged 0x8000...
+
+  file_off  static_off                new overwritten activation_write_covers
+0x00007210  0x00000010 0x0000000000003450        True True
+0x00007218  0x00000018 0x00000000000033d0       False False
+0x00007228  0x00000028 0x0000000000003550       False False
+0x00007230  0x00000030 0x00000000000033d0       False False
+0x00007240  0x00000040 0x00000000000035f0       False False
+0x00007248  0x00000048 0x00000000000033d0       False False
+0x00007258  0x00000058 0x000000000000380c        True True
+0x00007260  0x00000060 0x00000000000033d0        True True
+0x00007270  0x00000070 0x00000000000033d0        True True
+0x00007278  0x00000078 0x00000000000038c4        True True
+0x00007280  0x00000080 0x00000000000033d0        True True
+0x00007290  0x00000090 0x0000000000003b7c        True True
+0x00007298  0x00000098 0x00000000000033d0       False True
+0x00007438  0x00000238 0x00000000000036c0       False False
+0x00007440  0x00000240 0x00000000000033d0       False False
+0x00007450  0x00000250 0x0000000000003f2c        True True
+0x00007458  0x00000258 0x00000000000033d0        True True
+0x00007468  0x00000268 0x0000000000003f70       False False
+0x00007470  0x00000270 0x00000000000033d0       False False
+0x00008238  0x00001038 0x00000000000082f0       False False
+0x00008240  0x00001040 0x00000000000083f0       False False
+0x00008278  0x00001078 0x0000000000008410       False False
+0x000085a0  0x000013a0 0x0000000000008620       False False
+0x000085a8  0x000013a8 0x00000000000086a8       False False
+0x000085b8  0x000013b8 0x0000000000008708       False False
+0x000085d8  0x000013d8 0x0000000000008688       False False
+
+Activation writes that overlap a relocation are measured
+bytes from section 3; they win over the loader value
+(CONTRACT.md 1.0 section 3, relocation.loaded).
+
+3. Measured activation bytes (setup.activation)
+-----------------------------------------------
+Source: ibmi_activation.known_static
+   = ARTSTR's measured activation (runtime_dumps/2026-11-02/artstp/ARTSTR.obj and
+     activation-static-r30.txt) transferred by dictionary id/size/record; ADDART's
+     startup flags are from runtime_dumps/2026-11-08/addarty/dump101.txt,dump102.txt.
+   Bytes: 1817 in 65 writes; each segment above is one write.
+
+4. Unknown memory (state.memory.unknown_ranges)
+-----------------------------------------------
+PEP:
+  0x000000..0x001000  object header bytes no page directory entry maps: copied for address resolution, not data
+  0x007204..0x007214  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007218..0x007254  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007263..0x007264  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007297..0x007298  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x00729d..0x0072a0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ba..0x0072c0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ca..0x0072d0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072d9..0x0072e0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ea..0x0072f0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0073f0..0x007450  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007460..0x007490  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007510..0x0075e0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x00769e..0x0076a0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0076e8..0x007a00  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007bad..0x007cc0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007f10..0x009000  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x180000..0x188020  system stack: not part of the object, no dump holds it
+  0x188028..0x220000  system stack: not part of the object, no dump holds it
+  0x300000..0x300004  PEP argument block: only the count at +4 is written; the rest is the caller's unknown frame
+  0x300008..0x300100  PEP argument block: only the count at +4 is written; the rest is the caller's unknown frame
+ADDART:
+  0x000000..0x001000  object header bytes no page directory entry maps: copied for address resolution, not data
+  0x007204..0x007214  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007218..0x007254  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007263..0x007264  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007297..0x007298  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x00729d..0x0072a0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ba..0x0072c0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ca..0x0072d0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072d9..0x0072e0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0072ea..0x0072f0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0073f0..0x007450  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007460..0x007490  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007510..0x0075e0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x00769e..0x0076a0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x0076e8..0x007a00  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007bad..0x007cc0  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x007f10..0x009000  static page byte the activation does not establish (no measured field; INIT/unknown policy)
+  0x180000..0x188020  system stack: not part of the object, no dump holds it
+  0x188028..0x220000  system stack: not part of the object, no dump holds it
+
+5. Tags (state.memory.tags)
+----------------------------
+Every tag is installed by the loader for a relocation above; a later
+activation write removes the tag of each block it touches.
+  block 0x0000000000007220  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007230  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007240  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007430  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007440  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007460  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000007470  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000008230  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000008240  tag 0x8000000000000000  loader-relocation
+  block 0x0000000000008270  tag 0x8000000000000000  loader-relocation
+  block 0x00000000000085a0  tag 0x8000000000000000  loader-relocation
+  block 0x00000000000085b0  tag 0x8000000000000000  loader-relocation
+  block 0x00000000000085d0  tag 0x8000000000000000  loader-relocation
+
+6. State-only values (not image bytes)
+--------------------------------------
+system_constants (fixed-address; measured or masked):
+  0xffffffffffff8130  value 0x0000000000000000  unknown_mask 0xffffffffffffffff  ibmi_system.UNMEASURED_CONSTANTS (no measured bits)
+  0xffffffffffff8140  value 0x0000000000000000  unknown_mask 0xffffffffffffffff  ibmi_system.UNMEASURED_CONSTANTS (no measured bits)
+  0xffffffffffff8148  value 0x000000000006666a  unknown_mask 0xfffffffffff00000  art200_runner.SYSTEM_CONSTANTS (measured native constant)
+  0xffffffffffff8160  value 0x00000000f0f0f000  unknown_mask 0xffffffff00000000  art200_runner.SYSTEM_CONSTANTS (measured native constant)
+
+initial registers (setup.initial_state; emulator policy):
+  r1=0x0000000000188000
+  r2=0x0000000000100000
+  r28=0x0000000000110000
+  r30=0x0000000000007200
+  r31=0x0000000000208000
+  lr=0x00000000fffffff0 (return sentinel)
+  ctr=0x0000000000000000
+  cr: fields 0-7 unknown; xer bits 32,33,36-39,41-43 unknown, 34/35/40 unmodelled
+  r1+32 (system stack) holds the TOC base 0x0000000000100000
+
+7. Entry-specific bytes
+-----------------------
+PEP: r3 = the PEP argument block and the block is unknown except the count.
+ADDART: r3 = 0 and no PEP argument block is written; every other byte above
+is identical between the two entry images.
+

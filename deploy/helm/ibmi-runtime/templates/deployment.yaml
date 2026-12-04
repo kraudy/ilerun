@@ -1,0 +1,194 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ibmi-runtime.fullname" . }}
+  labels:
+    {{- include "ibmi-runtime.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "ibmi-runtime.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibmi-runtime.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.metrics.scrapeAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.service.ports.http | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "ibmi-runtime.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      terminationGracePeriodSeconds: {{ .Values.runtime.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.scheduling.topologySpread }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "ibmi-runtime.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "ibmi-runtime.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- if .Values.scheduling.podAntiAffinity }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "ibmi-runtime.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      containers:
+        - name: ibmi-runtime
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ibmitermd
+          args:
+            - --bind
+            - "0.0.0.0"
+            - --tcp
+            - {{ .Values.service.ports.ndjson | quote }}
+            - --tn5250
+            - {{ .Values.service.ports.tn5250 | quote }}
+            - --http
+            - {{ .Values.service.ports.http | quote }}
+            - --web-file
+            - /usr/local/share/ibmi/acs5250.html
+            - --curlib
+            - "$(IBMI_CURLIB)"
+            - --ppcrun
+            - /usr/local/bin/ppcrun
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.ports.http }}
+              protocol: TCP
+            - name: ndjson
+              containerPort: {{ .Values.service.ports.ndjson }}
+              protocol: TCP
+            - name: tn5250
+              containerPort: {{ .Values.service.ports.tn5250 }}
+              protocol: TCP
+          env:
+            - name: IBMI_PG_SCHEMA
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "ibmi-runtime.fullname" . }}-config
+                  key: IBMI_PG_SCHEMA
+            - name: IBMI_LIBL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "ibmi-runtime.fullname" . }}-config
+                  key: IBMI_LIBL
+            - name: IBMI_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "ibmi-runtime.fullname" . }}-config
+                  key: IBMI_USER
+            - name: IBMI_CURLIB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "ibmi-runtime.fullname" . }}-config
+                  key: IBMI_CURLIB
+            {{- if .Values.postgresql.existingSecret }}
+            - name: IBMI_PG_CONNINFO
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgresql.existingSecret }}
+                  key: {{ .Values.postgresql.secretKey }}
+            {{- end }}
+            - name: IBMI_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "auth.existingSecret must be set (pre-created Secret holding IBMI_API_TOKEN)" .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.secretKey }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.probes.startup.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: work
+              mountPath: /opt/ibmi/work
+            - name: objects
+              mountPath: /opt/ibmi/objects
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.persistence.tmpSizeLimit }}
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .Values.persistence.workSizeLimit }}
+        - name: objects
+          {{- if .Values.persistence.objectsExistingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.objectsExistingClaim }}
+            readOnly: true
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.persistence.objectsEmptyDirSizeLimit }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

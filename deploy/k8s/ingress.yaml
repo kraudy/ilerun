@@ -1,0 +1,46 @@
+# External HTTP/WebSocket/RPC ingress.
+# Intentionally exposes ONLY `/`, `/ws`, and `/api`; internal endpoints
+# (`/metrics`, `/healthz`, `/readyz`) are NOT routed externally.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ibmi-runtime
+  namespace: ibmi-runtime
+  labels:
+    app.kubernetes.io/name: ibmi-runtime
+    app.kubernetes.io/component: runtime
+    app.kubernetes.io/part-of: ilerun
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - ibmi.example.com
+      secretName: ibmi-runtime-tls
+  rules:
+    - host: ibmi.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: ibmi-nginx
+                port:
+                  number: 8080
+          - path: /ws
+            pathType: Exact
+            backend:
+              service:
+                name: ibmi-nginx
+                port:
+                  number: 8080
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: ibmi-nginx
+                port:
+                  number: 8080

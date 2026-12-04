@@ -1,0 +1,1761 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IBM i 5250 Terminal — ACS Web Client (ibmi-5250-ndjson/1)</title>
+<style>
+  :root {
+    --bg: #030507;
+    --chrome: #0a0f14;
+    --strip: #070b0f;
+    --oia: #05080b;
+    --stage: #000000;
+    --border: #1b2a22;
+    --accent: #33ff66;
+    --accent-fg: #030a05;
+    --text: #d8f5e0;
+    --muted: #6c8776;
+    --btn-bg: #0f171c;
+    --btn-bd: #21342c;
+    --btn-hover: #172722;
+  }
+  body.theme-acs {
+    --bg: #0a0f18;
+    --chrome: #111824;
+    --strip: #0d131e;
+    --oia: #0c121d;
+    --stage: #070b11;
+    --border: #1e293b;
+    --accent: #38bdf8;
+    --accent-fg: #0b0f17;
+    --text: #e2e8f0;
+    --muted: #64748b;
+    --btn-bg: #131c2b;
+    --btn-bd: #253247;
+    --btn-hover: #1d2b40;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+  .shell { display: flex; flex-direction: column; height: 100vh; }
+  .toolbar {
+    display: flex; align-items: center; gap: 6px; padding: 0 10px;
+    height: 40px; background: var(--chrome); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .badge {
+    background: var(--accent); color: var(--accent-fg);
+    font: 700 11px/22px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    padding: 0 8px; border-radius: 3px; letter-spacing: 0.4px;
+  }
+  .title { font-size: 13px; font-weight: 700; white-space: nowrap; }
+  .sep { width: 1px; height: 18px; background: var(--border); flex-shrink: 0; }
+  input.ws-url {
+    background: #04070a; color: var(--text); border: 1px solid var(--btn-bd);
+    border-radius: 3px; padding: 4px 7px; width: 205px;
+    font: 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  }
+  input.ws-url:focus { outline: none; border-color: var(--accent); }
+  button {
+    background: var(--btn-bg); color: var(--text); border: 1px solid var(--btn-bd);
+    border-radius: 3px; padding: 4px 8px; font-size: 11px; cursor: pointer;
+    white-space: nowrap; transition: background 0.1s, border-color 0.1s;
+  }
+  button:hover { background: var(--btn-hover); border-color: var(--accent); }
+  button.primary {
+    background: var(--accent); color: var(--accent-fg);
+    border-color: var(--accent); font-weight: 700;
+  }
+  button.active { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .spacer { flex: 1; }
+
+  .quick-bar {
+    display: flex; flex-direction: column; gap: 3px; padding: 3px 10px;
+    background: var(--strip); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .quick-bar.collapsed { display: none; }
+  .quick-row {
+    display: flex; align-items: center; gap: 5px; min-height: 25px;
+    overflow-x: auto;
+  }
+  .q-group {
+    font: 700 10px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    color: var(--muted); letter-spacing: 0.4px; white-space: nowrap; padding-right: 2px;
+  }
+  .q-group.compile { color: #ffe14d; }
+  .q-cmd {
+    font: 700 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    color: #38e8ff; padding: 2px 7px;
+  }
+  .q-cmp-dds {
+    font: 700 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    color: #ffe14d; padding: 2px 7px;
+  }
+  .q-cmp-ile {
+    font: 700 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    color: #33ff66; padding: 2px 7px;
+  }
+  .q-aid {
+    font: 700 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    color: #7db4ff; padding: 2px 7px;
+  }
+
+  .rec-btn {
+    display: inline-flex; align-items: center; gap: 5px; font-weight: 700;
+  }
+  .rec-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: #ef4444;
+    display: inline-block; opacity: 0.8;
+  }
+  .rec-btn.recording {
+    background: #3b0d14; border-color: #ef4444; color: #fca5a5;
+  }
+  .rec-btn.recording .rec-dot {
+    background: #ff5252; opacity: 1; box-shadow: 0 0 6px #ff5252;
+  }
+  .rec-badge {
+    display: inline-block; min-width: 17px; text-align: center;
+    padding: 0 4px; border-radius: 8px; font: 700 10px/15px ui-monospace, monospace;
+    background: #1e293b; color: #94a3b8;
+  }
+  .rec-badge.has-steps { background: var(--accent); color: var(--accent-fg); }
+
+  .export-wrap { position: relative; display: inline-flex; }
+  .export-menu {
+    display: none; position: absolute; top: calc(100% + 4px); right: 0; z-index: 40;
+    min-width: 225px; background: var(--chrome); border: 1px solid var(--border);
+    border-radius: 4px; box-shadow: 0 10px 28px rgba(0,0,0,0.6); padding: 4px;
+    flex-direction: column; gap: 2px;
+  }
+  .export-menu.open { display: flex; }
+  .export-menu button {
+    text-align: left; border: none; background: transparent; padding: 6px 10px;
+    border-radius: 3px; width: 100%;
+  }
+  .export-menu button:hover { background: var(--btn-hover); color: var(--accent); }
+  .export-menu .menu-sep { height: 1px; background: var(--border); margin: 3px 4px; }
+
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; z-index: 60;
+    background: rgba(3,5,7,0.75); align-items: center; justify-content: center;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(780px, calc(100vw - 40px)); height: min(520px, calc(100vh - 48px));
+    background: var(--chrome); border: 1px solid var(--border); border-radius: 6px;
+    display: flex; flex-direction: column; padding: 14px 16px; gap: 10px;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.7);
+  }
+  .modal-hdr { display: flex; align-items: center; gap: 8px; }
+  .modal-title { font-size: 14px; font-weight: 700; color: #ffffff; }
+  .modal-pre {
+    flex: 1; background: #04070a; color: #d8f5e0; border: 1px solid var(--border);
+    border-radius: 4px; padding: 10px; resize: none; outline: none;
+    font: 11px/1.45 ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    white-space: pre; overflow: auto;
+  }
+  .modal-ftr { display: flex; align-items: center; gap: 8px; }
+  .modal-status {
+    flex: 1; font: 11px ui-monospace, monospace; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .stage {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    background: var(--stage); position: relative; overflow: hidden;
+    padding: 6px;
+  }
+  canvas {
+    display: block; outline: none; cursor: text;
+    border-radius: 3px; border: 1px solid var(--border);
+  }
+  canvas.link-hover { cursor: pointer; }
+
+  .wire-drawer {
+    display: none; height: 108px; background: #05080c;
+    border-top: 1px solid var(--border); padding: 6px 10px;
+    flex-direction: column; gap: 4px; flex-shrink: 0;
+  }
+  .wire-drawer.open { display: flex; }
+  .wire-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font: 700 10px ui-monospace, "JetBrains Mono", monospace; color: var(--accent);
+  }
+  .wire-log {
+    flex: 1; background: transparent; color: #94a3b8; border: none; resize: none;
+    font: 11px ui-monospace, "JetBrains Mono", monospace; outline: none;
+  }
+
+  .oia {
+    display: flex; align-items: center; gap: 10px; padding: 0 12px;
+    height: 28px; background: var(--oia); border-top: 1px solid var(--accent);
+    font: 11px ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    flex-shrink: 0;
+  }
+  .oia-sys { color: #38e8ff; font-weight: 700; }
+  .oia-unit { color: var(--accent); font-weight: 700; }
+  .pill {
+    padding: 1px 6px; border-radius: 2px; font-size: 10px; font-weight: 700;
+    border: 1px solid #22c55e; background: #072013; color: #33ff66;
+  }
+  .pill.locked { border-color: #f59e0b; background: #2e1f06; color: #ffe14d; }
+  .pill.err { border-color: #ef4444; background: #2d0b0b; color: #ff6b6b; }
+  .pill.ins { border-color: #38e8ff; background: #082330; color: #38e8ff; display: none; }
+  .oia-msg {
+    flex: 1; color: var(--muted); white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; font-family: ui-sans-serif, sans-serif; font-size: 11px;
+  }
+  .oia-pos { font-weight: 700; color: #ffffff; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="toolbar">
+    <span class="badge">5250</span>
+    <span class="title">IBM i Terminal</span>
+    <span class="sep"></span>
+    <input id="wsUrl" class="ws-url" value="ws://127.0.0.1:8080/ws" spellcheck="false" aria-label="WebSocket URL">
+    <input id="apiToken" class="ws-url" type="password" style="max-width:160px" placeholder="API Token" spellcheck="false" aria-label="API Token">
+    <button id="btnConnect">Connect</button>
+    <button id="btnDemo" class="active">Demo</button>
+    <span class="spacer"></span>
+    <button id="btnRec" class="rec-btn" title="Start/Stop 5250 Session Recorder">
+      <span class="rec-dot"></span>
+      <span id="recLabel">Rec</span>
+      <span id="recBadge" class="rec-badge">0</span>
+    </button>
+    <div class="export-wrap">
+      <button id="btnExport" disabled title="Export recorded 5250 session">Export &#9662;</button>
+      <div id="exportMenu" class="export-menu">
+        <button id="btnExportScript">Export .script (ppcrun --dspf-script)</button>
+        <button id="btnExportNdjson">Export NDJSON (ibmi-5250-ndjson/1)</button>
+        <div class="menu-sep"></div>
+        <button id="btnPreviewRec">Preview / Copy to Clipboard...</button>
+        <button id="btnClearRec">Clear Recording</button>
+      </div>
+    </div>
+    <span class="sep"></span>
+    <button id="btnToggleBar" title="Toggle ACS quick-launch toolbar">Toolbar &#9652;</button>
+    <button id="btnTheme" title="Toggle Classic 5250 / Modern ACS Slate theme">Theme: Classic 5250</button>
+    <button id="btnSnap" title="Request fresh screen snapshot">Snapshot</button>
+    <button id="btnCopy" title="Copy 24x80 screen to clipboard">Copy</button>
+    <button id="btnWire" title="Toggle ibmi-5250-ndjson/1 wire log">Wire Log</button>
+  </div>
+
+  <div class="quick-bar" id="quickBar">
+    <div class="quick-row">
+      <span class="q-group">PDM</span>
+      <button class="q-cmd" data-cmd="GO MAIN">MAIN</button>
+      <button class="q-cmd" data-cmd="WRKMBRPDM">WRKMBRPDM</button>
+      <button class="q-cmd" data-cmd="WRKLIBPDM">WRKLIBPDM</button>
+      <button class="q-cmd" data-cmd="WRKOBJPDM">WRKOBJPDM</button>
+      <button class="q-cmd" data-cmd="WRKACTJOB">WRKACTJOB</button>
+      <button class="q-cmd" data-cmd="DSPJOBLOG">DSPJOBLOG</button>
+      <button class="q-cmd" data-cmd="STRSQL">STRSQL</button>
+      <span class="sep"></span>
+      <button class="q-aid" data-aid="F4">F4 Prompt</button>
+      <button class="q-aid" data-aid="F9">F9 Retrieve</button>
+      <button class="q-aid" data-aid="F3">F3 Exit</button>
+      <button class="q-aid" data-aid="F12">F12 Cancel</button>
+      <span class="spacer"></span>
+      <span id="dynamicKeys" style="display:flex;gap:5px;align-items:center"></span>
+      <button class="q-aid" data-aid="PageUp">PgUp</button>
+      <button class="q-aid" data-aid="PageDown">PgDn</button>
+      <button class="primary" data-aid="Enter">Enter &#8629;</button>
+    </div>
+    <div class="quick-row">
+      <span class="q-group compile">COMPILE (F4)</span>
+      <button class="q-cmp-dds" data-prompt-cmd="CRTPF">CRTPF</button>
+      <button class="q-cmp-dds" data-prompt-cmd="CRTLF">CRTLF</button>
+      <button class="q-cmp-dds" data-prompt-cmd="CRTDSPF">CRTDSPF</button>
+      <button class="q-cmp-dds" data-prompt-cmd="CRTDTAARA">CRTDTAARA</button>
+      <button class="q-cmp-dds" data-prompt-cmd="RUNSQLSTM">RUNSQLSTM</button>
+      <span class="sep"></span>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTBNDRPG">CRTBNDRPG</button>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTSQLRPGI">CRTSQLRPGI</button>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTBNDCL">CRTBNDCL</button>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTBNDC">CRTBNDC</button>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTPGM">CRTPGM</button>
+      <button class="q-cmp-ile" data-prompt-cmd="CRTSRVPGM">CRTSRVPGM</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <canvas id="screen" tabindex="0" width="960" height="560"></canvas>
+  </div>
+
+  <div class="wire-drawer" id="wireDrawer">
+    <div class="wire-hdr">
+      <span>NDJSON WIRE LOG (ibmi-5250-ndjson/1)</span>
+      <span id="wireRev">Rev #0</span>
+    </div>
+    <textarea id="wireLog" class="wire-log" readonly></textarea>
+  </div>
+
+  <div class="oia">
+    <span class="oia-unit">4-001</span>
+    <span id="oiaSys" class="oia-sys">LINUXIBMI</span>
+    <span id="oiaStatus" class="pill">READY</span>
+    <span id="oiaIns" class="pill ins">INS</span>
+    <span id="oiaFmt" style="font-weight:700;color:#ffffff">MAIN</span>
+    <span id="oiaInd" style="color:#94a3b8"></span>
+    <span id="oiaBanner" class="oia-msg">Classic 5250 mode — click any F-key on screen or double-click subfile rows</span>
+    <span id="oiaMode" style="color:#5ca4ff">DEMO</span>
+    <span id="oiaCursor" class="oia-pos">20/07</span>
+    <span id="oiaDims" style="color:#6c8776">24x80</span>
+  </div>
+</div>
+
+<div id="recModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Recorded 5250 Session Preview">
+  <div class="modal-card">
+    <div class="modal-hdr">
+      <span id="recModalTitle" class="modal-title">5250 Session Recording (0 steps)</span>
+      <span class="spacer"></span>
+      <button id="tabScript" class="primary">.script (ppcrun)</button>
+      <button id="tabNdjson">NDJSON Replay</button>
+    </div>
+    <textarea id="recPreviewText" class="modal-pre" readonly spellcheck="false"></textarea>
+    <div class="modal-ftr">
+      <span id="recModalStatus" class="modal-status"></span>
+      <button id="btnModalCopy">Copy to Clipboard</button>
+      <button id="btnModalDownload" class="primary">Download</button>
+      <button id="btnModalClose">Close</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d');
+  const quickBar = document.getElementById('quickBar');
+  const dynamicKeysEl = document.getElementById('dynamicKeys');
+  const wsUrlEl = document.getElementById('wsUrl');
+  const apiTokenEl = document.getElementById('apiToken');
+  const btnConnect = document.getElementById('btnConnect');
+  const btnDemo = document.getElementById('btnDemo');
+  const btnTheme = document.getElementById('btnTheme');
+  const btnToggleBar = document.getElementById('btnToggleBar');
+  const btnRec = document.getElementById('btnRec');
+  const recLabel = document.getElementById('recLabel');
+  const recBadge = document.getElementById('recBadge');
+  const btnExport = document.getElementById('btnExport');
+  const exportMenu = document.getElementById('exportMenu');
+  const recModal = document.getElementById('recModal');
+  const recModalTitle = document.getElementById('recModalTitle');
+  const recPreviewText = document.getElementById('recPreviewText');
+  const recModalStatus = document.getElementById('recModalStatus');
+  const tabScript = document.getElementById('tabScript');
+  const tabNdjson = document.getElementById('tabNdjson');
+  const oiaSys = document.getElementById('oiaSys');
+  const oiaStatus = document.getElementById('oiaStatus');
+  const oiaIns = document.getElementById('oiaIns');
+  const oiaFmt = document.getElementById('oiaFmt');
+  const oiaInd = document.getElementById('oiaInd');
+  const oiaBanner = document.getElementById('oiaBanner');
+  const oiaMode = document.getElementById('oiaMode');
+  const oiaCursor = document.getElementById('oiaCursor');
+  const oiaDims = document.getElementById('oiaDims');
+  const wireDrawer = document.getElementById('wireDrawer');
+  const wireLog = document.getElementById('wireLog');
+  const wireRev = document.getElementById('wireRev');
+
+  const PALETTES = {
+    classic: {
+      name: 'Classic 5250',
+      screenBg: '#000000',
+      green: '#33ff66',
+      white: '#ffffff',
+      turquoise: '#38e8ff',
+      blue: '#5ca4ff',
+      yellow: '#ffe14d',
+      red: '#ff5252',
+      pink: '#ff7ad9',
+      fieldText: '#33ff66',
+      fieldBg: 'rgba(51,255,102,0.03)',
+      fieldFocusBg: 'rgba(56,232,255,0.10)',
+      fieldUnderline: '#28c758',
+      fieldFocusUnderline: '#38e8ff',
+      cursor: '#33ff66',
+      cursorAlpha: 'rgba(51,255,102,0.45)',
+      oiaRule: '#1c402a',
+      oiaText: '#33ff66'
+    },
+    acs: {
+      name: 'ACS Slate',
+      screenBg: '#090e16',
+      green: '#4ade80',
+      white: '#f1f5f9',
+      turquoise: '#38bdf8',
+      blue: '#60a5fa',
+      yellow: '#facc15',
+      red: '#f87171',
+      pink: '#f472b6',
+      fieldText: '#e2f8ec',
+      fieldBg: 'rgba(56,189,248,0.07)',
+      fieldFocusBg: 'rgba(56,189,248,0.18)',
+      fieldUnderline: '#3b7a62',
+      fieldFocusUnderline: '#38bdf8',
+      cursor: '#38bdf8',
+      cursorAlpha: 'rgba(56,189,248,0.42)',
+      oiaRule: '#1e293b',
+      oiaText: '#38bdf8'
+    }
+  };
+
+  let themeKey = 'classic';
+  try {
+    if (localStorage.getItem('ibmi_5250_theme') === 'acs') themeKey = 'acs';
+  } catch (_) {}
+
+  let ws = null;
+  let mode = 'DEMO';
+  let screen = null;
+  let activeFieldIdx = -1;
+  let curRow = 1, curCol = 1;
+  let insertMode = false;
+  let inhibited = false;
+  let cursorOn = true;
+  let rev = 0;
+  let clickableFkeys = []; // {row1, colStart1, colEnd1, aid}
+  let demoStack = ['MAIN'];
+  let metrics = { cellW: 11, cellH: 21, ox: 14, oy: 10, fontPx: 16, w: 960, h: 560, oiaY: 520 };
+
+  const pad80 = (s) => (s.length >= 80 ? s.slice(0, 80) : s + ' '.repeat(80 - s.length));
+  const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
+
+  // --- Interactive 5250 Session Recorder (.script for ppcrun + ibmi-5250-ndjson/1) ---
+  const recorder = {
+    active: false,
+    steps: [],
+    pendingIdx: -1,
+    previewFmt: 'script'
+  };
+
+  function collapseSpaces(s) {
+    return String(s || '').trim().replace(/\s+/g, ' ');
+  }
+
+  function sanitizeComment(s) {
+    return collapseSpaces(String(s || '').replace(/[\r\n]+/g, ' '));
+  }
+
+  function sanitizeScriptName(name, fallback) {
+    const clean = String(name || '').trim().replace(/[^A-Za-z0-9_$#@*]/g, '').slice(0, 31);
+    return clean || fallback;
+  }
+
+  // Matches dsp_split_tokens() in c/src/ibmi_dsp.c (no backslash escapes; adjacent quoted chunks join)
+  function quoteScriptValue(raw) {
+    const clean = String(raw == null ? '' : raw).replace(/[\r\n]/g, ' ');
+    if (!clean.includes('"')) return '"' + clean + '"';
+    if (!clean.includes("'")) return "'" + clean + "'";
+    const parts = clean.split('"');
+    let out = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].length > 0) out += '"' + parts[i] + '"';
+      if (i + 1 < parts.length) out += '\'"\'';
+    }
+    return out || '""';
+  }
+
+  function inferSflFormat(fmt) {
+    const m = String(fmt || '').trim().match(/(\d+)$/);
+    return m ? ('SFL' + m[1]) : 'SFL01';
+  }
+
+  function extractScreenTitle(scr) {
+    if (!scr || !Array.isArray(scr.lines)) return (scr && scr.format) || '';
+    const first = collapseSpaces(scr.lines[0] || '');
+    if (first) return first;
+    for (const ln of scr.lines) {
+      const t = collapseSpaces(ln);
+      if (t) return t;
+    }
+    return (scr.oia && scr.oia.format) || scr.format || '';
+  }
+
+  function extractKeyLine(scr) {
+    if (!scr) return '';
+    if (scr.oia && scr.oia.message && scr.oia.message.trim()) return collapseSpaces(scr.oia.message);
+    if (Array.isArray(scr.lines)) {
+      if (scr.lines.length >= 24) {
+        const bottom = collapseSpaces(scr.lines[23]);
+        if (bottom) return bottom;
+      }
+      if (scr.lines.length >= 2) {
+        const second = collapseSpaces(scr.lines[1]);
+        if (second) return second;
+      }
+      for (let i = 2; i < scr.lines.length; i++) {
+        const t = collapseSpaces(scr.lines[i]);
+        if (t) return t;
+      }
+    }
+    return '';
+  }
+
+  function inferFieldLabel(scr, f) {
+    if (f.sfl_rrn > 0) return /^OPT/i.test(f.name || '') ? 'Opt' : (f.name || 'SFL');
+    if (scr && Array.isArray(scr.lines) && f.row >= 1 && f.row <= scr.lines.length && f.col > 1) {
+      const left = (scr.lines[f.row - 1] || '').slice(0, f.col - 1);
+      const chunks = left.split(/\s{3,}/).filter(Boolean);
+      if (chunks.length > 0) {
+        const cand = collapseSpaces(chunks[chunks.length - 1].trim().replace(/[\s.:]+$/, ''));
+        if (cand) return cand;
+      }
+    }
+    return f.name || 'FIELD';
+  }
+
+  function updateRecorderUi() {
+    btnRec.classList.toggle('recording', recorder.active);
+    recLabel.textContent = recorder.active ? 'Stop' : 'Rec';
+    recBadge.textContent = String(recorder.steps.length);
+    recBadge.classList.toggle('has-steps', recorder.steps.length > 0);
+    btnExport.disabled = recorder.steps.length === 0;
+    if (recModal.classList.contains('open')) renderRecModal();
+  }
+
+  function recordSubmit(scr, aidName) {
+    if (!recorder.active || !scr) return;
+    const rawFmt = scr.format || (scr.oia && scr.oia.format) || 'SCREEN';
+    const edits = [];
+    for (const f of scr.fields) {
+      if (!isEditable(f) || (!f.modified && f.value === f.originalValue)) continue;
+      edits.push({
+        name: f.name || '',
+        label: inferFieldLabel(scr, f),
+        row: f.row,
+        col: f.col,
+        value: f.value,
+        sflRrn: f.sfl_rrn || 0,
+        hidden: !!f.hidden
+      });
+    }
+    recorder.steps.push({
+      stepNumber: recorder.steps.length + 1,
+      timestampIso: new Date().toISOString(),
+      format: rawFmt,
+      sflFormat: inferSflFormat(rawFmt),
+      aid: (aidName || 'Enter').trim() || 'Enter',
+      screenTitle: extractScreenTitle(scr),
+      screenKeyLine: extractKeyLine(scr),
+      edits,
+      hasResult: false,
+      resultStatus: '',
+      resultFormat: '',
+      resultTitle: '',
+      resultKeyLine: ''
+    });
+    recorder.pendingIdx = recorder.steps.length - 1;
+    updateRecorderUi();
+  }
+
+  function recordResultScreen(scr) {
+    if (!recorder.active || recorder.pendingIdx < 0 || recorder.pendingIdx >= recorder.steps.length) return;
+    const step = recorder.steps[recorder.pendingIdx];
+    step.hasResult = true;
+    step.resultStatus = 'screen';
+    step.resultFormat = scr.format || (scr.oia && scr.oia.format) || '';
+    step.resultTitle = extractScreenTitle(scr);
+    step.resultKeyLine = extractKeyLine(scr);
+    recorder.pendingIdx = -1;
+    updateRecorderUi();
+  }
+
+  function recordResultError(message) {
+    if (!recorder.active || recorder.pendingIdx < 0 || recorder.pendingIdx >= recorder.steps.length) return;
+    const step = recorder.steps[recorder.pendingIdx];
+    step.hasResult = true;
+    step.resultStatus = 'error';
+    step.resultKeyLine = sanitizeComment(message || 'Host error');
+    recorder.pendingIdx = -1;
+    updateRecorderUi();
+  }
+
+  function recordResultExit(obj) {
+    if (!recorder.active || recorder.pendingIdx < 0 || recorder.pendingIdx >= recorder.steps.length) return;
+    const step = recorder.steps[recorder.pendingIdx];
+    step.hasResult = true;
+    step.resultStatus = 'exit';
+    step.resultFormat = obj.program || 'job';
+    step.resultKeyLine = sanitizeComment(
+      obj.reason ? `status=${obj.status || 0} reason=${obj.reason}` : `status=${obj.status || 0}`
+    );
+    recorder.pendingIdx = -1;
+    updateRecorderUi();
+  }
+
+  function exportRecordedScript() {
+    const out = [
+      '# IBM i 5250 Recorded Session (.script for ppcrun --dspf-script)',
+      `# Generated: ${new Date().toISOString()}  Steps: ${recorder.steps.length}`
+    ];
+    for (const step of recorder.steps) {
+      out.push('#');
+      out.push(`# Step ${step.stepNumber}: format=${step.format} aid=${step.aid} title=${quoteScriptValue(sanitizeComment(step.screenTitle))}`);
+      if (step.screenKeyLine) {
+        out.push(`#   screen-line: ${quoteScriptValue(sanitizeComment(step.screenKeyLine))}`);
+      }
+      const sflMap = new Map();
+      const regular = [];
+      for (const e of step.edits) {
+        out.push(`#   field: ${e.name || 'FIELD'}@${e.row},${e.col} (${sanitizeComment(e.label)})=${quoteScriptValue(e.value)}${e.sflRrn > 0 ? ` [RRN=${e.sflRrn}]` : ''}`);
+        if (e.sflRrn > 0) {
+          if (!sflMap.has(e.sflRrn)) sflMap.set(e.sflRrn, []);
+          sflMap.get(e.sflRrn).push(e);
+        } else {
+          regular.push(e);
+        }
+      }
+      const sflFmt = sanitizeScriptName(step.sflFormat, 'SFL01');
+      const sortedRrns = Array.from(sflMap.keys()).sort((a, b) => a - b);
+      for (const rrn of sortedRrns) {
+        const toks = ['input', sflFmt, `RRN=${rrn}`];
+        for (const e of sflMap.get(rrn)) {
+          const fname = sanitizeScriptName(e.name, '');
+          if (fname) toks.push(`${fname}=${quoteScriptValue(e.value)}`);
+        }
+        out.push(toks.join(' '));
+      }
+      const fmt = sanitizeScriptName(step.format, 'SCREEN');
+      out.push(`expect ${fmt}`);
+      const exfmtToks = ['exfmt', fmt, `AID=${sanitizeScriptName(step.aid, 'Enter')}`];
+      for (const e of regular) {
+        const fname = sanitizeScriptName(e.name, '');
+        if (fname) exfmtToks.push(`${fname}=${quoteScriptValue(e.value)}`);
+      }
+      out.push(exfmtToks.join(' '));
+      if (step.hasResult) {
+        const parts = [`status=${step.resultStatus}`];
+        if (step.resultFormat) parts.push(`format=${step.resultFormat}`);
+        if (step.resultTitle) parts.push(`title=${quoteScriptValue(sanitizeComment(step.resultTitle))}`);
+        if (step.resultKeyLine) parts.push(`line=${quoteScriptValue(sanitizeComment(step.resultKeyLine))}`);
+        out.push(`#   assert-result: ${parts.join(' ')}`);
+      }
+    }
+    return out.join('\n') + '\n';
+  }
+
+  function exportRecordedNdjson() {
+    if (recorder.steps.length === 0) return '';
+    const lines = [];
+    for (const step of recorder.steps) {
+      const fields = {};
+      const sflMap = new Map();
+      const modified = [];
+      for (const e of step.edits) {
+        if (e.name) {
+          if (e.sflRrn > 0) {
+            if (!sflMap.has(e.sflRrn)) sflMap.set(e.sflRrn, {});
+            sflMap.get(e.sflRrn)[e.name] = e.value;
+          } else {
+            fields[e.name] = e.value;
+          }
+        }
+        modified.push({
+          name: e.name,
+          label: e.label,
+          row: e.row,
+          col: e.col,
+          value: e.value,
+          sfl_rrn: e.sflRrn
+        });
+      }
+      const obj = {
+        schema: 'ibmi-5250-ndjson/1',
+        type: 'input',
+        step: step.stepNumber,
+        timestamp: step.timestampIso,
+        format: step.format,
+        aid: step.aid,
+        fields
+      };
+      if (sflMap.size > 0) {
+        obj.sfl = Array.from(sflMap.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([rrn, flds]) => ({ rrn, fields: flds }));
+      }
+      if (modified.length > 0) obj.modified = modified;
+      obj.screen = {
+        format: step.format,
+        title: step.screenTitle,
+        key_line: step.screenKeyLine
+      };
+      if (step.hasResult) {
+        const res = { status: step.resultStatus };
+        if (step.resultFormat) res.format = step.resultFormat;
+        if (step.resultTitle) res.title = step.resultTitle;
+        if (step.resultKeyLine) res.key_line = step.resultKeyLine;
+        obj.result = res;
+      }
+      lines.push(JSON.stringify(obj));
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  function recordingFilename(ext) {
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+    return `session-${stamp}.${ext}`;
+  }
+
+  function downloadRecording(fmt) {
+    const isNd = fmt === 'ndjson';
+    const text = isNd ? exportRecordedNdjson() : exportRecordedScript();
+    const fname = recordingFilename(isNd ? 'ndjson' : 'script');
+    const blob = new Blob([text], { type: isNd ? 'application/x-ndjson;charset=utf-8' : 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    oiaBanner.textContent = `Downloaded ${fname} (${recorder.steps.length} steps)`;
+  }
+
+  function renderRecModal() {
+    const isNd = recorder.previewFmt === 'ndjson';
+    recModalTitle.textContent = `5250 Session Recording (${recorder.steps.length} steps)`;
+    tabScript.classList.toggle('primary', !isNd);
+    tabNdjson.classList.toggle('primary', isNd);
+    recPreviewText.value = isNd ? exportRecordedNdjson() : exportRecordedScript();
+    recModalStatus.textContent = `Download name: ${recordingFilename(isNd ? 'ndjson' : 'script')}`;
+  }
+
+  function openRecModal(fmt) {
+    recorder.previewFmt = fmt || 'script';
+    exportMenu.classList.remove('open');
+    recModal.classList.add('open');
+    renderRecModal();
+  }
+
+  function closeRecModal() {
+    recModal.classList.remove('open');
+    canvas.focus();
+  }
+
+  function applyTheme() {
+    document.body.classList.toggle('theme-acs', themeKey === 'acs');
+    btnTheme.textContent = 'Theme: ' + PALETTES[themeKey].name;
+    try { localStorage.setItem('ibmi_5250_theme', themeKey); } catch (_) {}
+    draw();
+  }
+
+  function colorFromNameOrByte(attr, pal) {
+    if (attr == null || attr === '') return null;
+    if (typeof attr === 'string') {
+      const low = attr.trim().toLowerCase();
+      if (low === 'green' || low === 'grn') return pal.green;
+      if (low === 'white' || low === 'wht' || low === 'hi') return pal.white;
+      if (low === 'turquoise' || low === 'cyan' || low === 'trq') return pal.turquoise;
+      if (low === 'blue' || low === 'blu') return pal.blue;
+      if (low === 'yellow' || low === 'ylw' || low === 'amber') return pal.yellow;
+      if (low === 'red') return pal.red;
+      if (low === 'pink' || low === 'pnk' || low === 'magenta') return pal.pink;
+    }
+    const byte = typeof attr === 'number' ? attr
+      : (typeof attr === 'string' && /^0x[0-9a-f]+$/i.test(attr.trim()) ? parseInt(attr.trim(), 16) : -1);
+    if (byte >= 0x20 && byte <= 0x3f) {
+      switch (byte & 0x3e) {
+        case 0x22: return pal.white;
+        case 0x28: case 0x2a: return pal.red;
+        case 0x30: return pal.turquoise;
+        case 0x32: return pal.yellow;
+        case 0x38: return pal.pink;
+        case 0x3a: return pal.blue;
+        default: return pal.green;
+      }
+    }
+    return null;
+  }
+
+  function isReverseAttr(obj) {
+    if (obj && obj.reverse === true) return true;
+    const attr = obj && obj.attr;
+    const byte = typeof attr === 'number' ? attr
+      : (typeof attr === 'string' && /^0x[0-9a-f]+$/i.test(attr.trim()) ? parseInt(attr.trim(), 16) : -1);
+    return byte >= 0x20 && byte <= 0x3f && (byte & 0x01) !== 0 && byte !== 0x27;
+  }
+
+  // Smart IBM i / PUB400 5250 color inference when server sends plain lines without line_attrs
+  function inferRowColor(r1, lineText, pal) {
+    if (screen && Array.isArray(screen.line_attrs) && screen.line_attrs[r1 - 1]) {
+      const explicit = screen.line_attrs[r1 - 1];
+      if (typeof explicit === 'string') {
+        const c = colorFromNameOrByte(explicit, pal);
+        if (c) return c;
+      } else if (explicit && typeof explicit.attr === 'string') {
+        const c = colorFromNameOrByte(explicit.attr, pal);
+        if (c) return c;
+      }
+    }
+    const trimmed = lineText.trim();
+    if (r1 === 1) return pal.white;
+    if (r1 === 2 && /System:|Library:|Position to|Subset/i.test(trimmed)) return pal.turquoise;
+    if (/^\s*F\d{1,2}=/.test(lineText) && r1 >= 21) return pal.blue;
+    if (r1 === 24 && trimmed.length > 0) {
+      if (/error|invalid|not found|failed|cannot|unknown|denied/i.test(trimmed)) return pal.red;
+      return pal.yellow;
+    }
+    if (/^\s*(Opt\s+|Library\s+|Object\s+|Subsystem\/Job\s+)/.test(lineText)) return pal.turquoise;
+    if (/^\s*(Type options|Select one of the following|Type choices, press Enter)/.test(lineText)) return pal.turquoise;
+    if (/^\s*\d+=/.test(lineText) && /\s+\d+=/.test(lineText)) return pal.blue;
+    if (/^\s*===>/.test(lineText) || /Selection or command/.test(lineText)) return pal.white;
+    return pal.green;
+  }
+
+  function scanClickableFkeys() {
+    clickableFkeys = [];
+    if (!screen) return;
+    const re = /\bF(\d{1,2})=[^\s]+(?:\s+[a-z][^\s]*)?/g;
+    for (let r = 0; r < screen.rows; r++) {
+      const line = screen.lines[r] || '';
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(line)) !== null) {
+        const fn = parseInt(m[1], 10);
+        if (fn >= 1 && fn <= 24) {
+          clickableFkeys.push({
+            row1: r + 1,
+            colStart1: m.index + 1,
+            colEnd1: m.index + m[0].length,
+            aid: 'F' + fn
+          });
+        }
+      }
+    }
+  }
+
+  function findFkeyAt(row1, col1) {
+    return clickableFkeys.find(k => k.row1 === row1 && col1 >= k.colStart1 && col1 <= k.colEnd1) || null;
+  }
+
+  // --- Rich built-in offline demo screens (MAIN -> WRKLIBPDM -> WRKOBJPDM -> STRSQL) ---
+  function buildDemoScreen(id, msg) {
+    if (id === 'WRKLIBPDM') {
+      return {
+        schema: 'ibmi-5250-ndjson/1', type: 'screen', op: 'exfmt', format: 'WRKLIBPDM',
+        rows: 24, cols: 80,
+        lines: [
+          pad80(' WRKLIBPDM              Work with Libraries Using PDM                LINUXIBMI '),
+          pad80('                                                                               '),
+          pad80(' Type options, press Enter.                                                    '),
+          pad80('   5=Display   12=Work with objects                                            '),
+          pad80('                                                                               '),
+          pad80(' Opt  Library     Type        Objects  Text / Location                         '),
+          pad80('      COMPANY     PROD             14  Company Dept/Employee Application       '),
+          pad80('      INVOICE     PROD              9  Invoice & Item Inquiry Suite            '),
+          pad80('      QGPL        SYS               4  General Purpose Library                 '),
+          pad80('      QTEMP       TMP               0  Job Temporary Library                   '),
+          pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''),
+          pad80('                                                                       Bottom  '),
+          pad80(' Parameters or command                                                         '),
+          pad80(' ===>                                                                          '),
+          pad80(' F3=Exit   F4=Prompt   F5=Refresh   F9=Retrieve   F12=Cancel                   '),
+          pad80(''),
+          pad80(' ' + (msg || 'Double-click a library row or enter 12 to open WRKOBJPDM (Demo)'))
+        ],
+        line_attrs: [
+          'white','green','turquoise','blue','green','turquoise',
+          'green','green','green','green','green','green','green','green','green','green','green','green',
+          'white','turquoise','white','blue','green','yellow'
+        ],
+        fields: [
+          { name: 'OPT', row: 7, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 1, underline: true },
+          { name: 'OPT', row: 8, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 2, underline: true },
+          { name: 'OPT', row: 9, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 3, underline: true },
+          { name: 'OPT', row: 10, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 4, underline: true },
+          { name: 'CMD', row: 21, col: 7, len: 70, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 0, underline: true }
+        ],
+        keys: [
+          { name: 'F3', kind: 'CF', aid: '0x33', active: true, text: 'Exit' },
+          { name: 'F4', kind: 'CF', aid: '0x34', active: true, text: 'Prompt' },
+          { name: 'F5', kind: 'CF', aid: '0x35', active: true, text: 'Refresh' },
+          { name: 'F9', kind: 'CF', aid: '0x39', active: true, text: 'Retrieve' },
+          { name: 'F12', kind: 'CA', aid: '0x3C', active: true, text: 'Cancel' }
+        ],
+        oia: { system: 'LINUXIBMI', format: 'WRKLIBPDM', status: 'INPUT_READY', cursor_row: 7, cursor_col: 3, ind_on: [31, 32] }
+      };
+    }
+    if (id === 'WRKOBJPDM') {
+      return {
+        schema: 'ibmi-5250-ndjson/1', type: 'screen', op: 'exfmt', format: 'WRKOBJPDM',
+        rows: 24, cols: 80,
+        lines: [
+          pad80(' WRKOBJPDM               Work with Objects Using PDM                 LINUXIBMI '),
+          pad80(' Library . . . . . :   COMPANY             Position to . . . . . . :           '),
+          pad80(' Type options, press Enter.                                                    '),
+          pad80('   5=Display   8=Display description   12=Call program                         '),
+          pad80('                                                                               '),
+          pad80(' Opt  Object      Type        Attribute   Rows/Size  Text                      '),
+          pad80('      DEPTS       *PGM        RPGLE        48 KB     Work with Departments     '),
+          pad80('      NEWEMP      *PGM        RPGLE        42 KB     Add New Employee          '),
+          pad80('      EMPLOYEES   *PGM        RPGLE        51 KB     Work with Employees       '),
+          pad80('      DEPARTMENT  *FILE       PF-DTA        5 rows   Departments Table         '),
+          pad80('      EMPLOYEE    *FILE       PF-DTA       42 rows   Employees Table           '),
+          pad80('      DEPTSD      *FILE       DSPF          3 fmts   Departments Display File  '),
+          pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''),
+          pad80('                                                                       Bottom  '),
+          pad80(' Parameters or command                                                         '),
+          pad80(' ===>                                                                          '),
+          pad80(' F3=Exit   F4=Prompt   F5=Refresh   F9=Retrieve   F12=Cancel                   '),
+          pad80(''),
+          pad80(' ' + (msg || 'Press F3 or F12 to pop back to WRKLIBPDM (Demo)'))
+        ],
+        line_attrs: [
+          'white','turquoise','turquoise','blue','green','turquoise',
+          'green','green','green','green','green','green','green','green','green','green','green','green',
+          'white','turquoise','white','blue','green','yellow'
+        ],
+        fields: [
+          { name: 'OPT', row: 7, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 1, underline: true },
+          { name: 'OPT', row: 8, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 2, underline: true },
+          { name: 'OPT', row: 9, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 3, underline: true },
+          { name: 'OPT', row: 10, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 4, underline: true },
+          { name: 'OPT', row: 11, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 5, underline: true },
+          { name: 'OPT', row: 12, col: 3, len: 2, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 6, underline: true },
+          { name: 'CMD', row: 21, col: 7, len: 70, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 0, underline: true }
+        ],
+        keys: [
+          { name: 'F3', kind: 'CF', aid: '0x33', active: true, text: 'Exit' },
+          { name: 'F4', kind: 'CF', aid: '0x34', active: true, text: 'Prompt' },
+          { name: 'F5', kind: 'CF', aid: '0x35', active: true, text: 'Refresh' },
+          { name: 'F9', kind: 'CF', aid: '0x39', active: true, text: 'Retrieve' },
+          { name: 'F12', kind: 'CA', aid: '0x3C', active: true, text: 'Cancel' }
+        ],
+        oia: { system: 'LINUXIBMI', format: 'WRKOBJPDM', status: 'INPUT_READY', cursor_row: 7, cursor_col: 3, ind_on: [31, 32] }
+      };
+    }
+    return {
+      schema: 'ibmi-5250-ndjson/1', type: 'screen', op: 'exfmt', format: 'MAIN',
+      rows: 24, cols: 80,
+      lines: [
+        pad80(' MAIN                         IBM i Main Menu                        LINUXIBMI '),
+        pad80('                                                            System:   LINUXIBMI'),
+        pad80(' Select one of the following:                                                  '),
+        pad80('                                                                               '),
+        pad80('      1. Work with libraries (WRKLIBPDM)                                       '),
+        pad80('      2. Work with objects (WRKOBJPDM)                                         '),
+        pad80('      3. Work with active jobs (WRKACTJOB)                                     '),
+        pad80('      4. Interactive SQL (STRSQL)                                              '),
+        pad80('      5. Command entry (QCMD)                                                  '),
+        pad80('                                                                               '),
+        pad80('     90. Sign off                                                              '),
+        pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''), pad80(''),
+        pad80(' Selection or command                                                          '),
+        pad80(' ===>                                                                          '),
+        pad80(''),
+        pad80(' F3=Exit   F4=Prompt   F9=Retrieve   F12=Cancel                                '),
+        pad80(''),
+        pad80(' ' + (msg || 'Demo mode active — select 1..5, click toolbar, or Connect to ibmitermd :8080'))
+      ],
+      line_attrs: [
+        'white','turquoise','turquoise','green','green','green','green','green','green','green','green',
+        'green','green','green','green','green','green','green','turquoise','white','green','blue','green','yellow'
+      ],
+      fields: [
+        { name: 'CMD', row: 20, col: 7, len: 70, usage: 'B', type: 'A', value: '', hidden: false, sfl_rrn: 0, underline: true }
+      ],
+      keys: [
+        { name: 'F3', kind: 'CF', aid: '0x33', active: true, text: 'Exit' },
+        { name: 'F4', kind: 'CF', aid: '0x34', active: true, text: 'Prompt' },
+        { name: 'F9', kind: 'CF', aid: '0x39', active: true, text: 'Retrieve' },
+        { name: 'F12', kind: 'CA', aid: '0x3C', active: true, text: 'Cancel' }
+      ],
+      oia: { system: 'LINUXIBMI', format: 'MAIN', status: 'INPUT_READY', cursor_row: 20, cursor_col: 7, ind_on: [] }
+    };
+  }
+
+  function isEditable(f) { return (f.usage === 'B' || f.usage === 'I') && f.len > 0; }
+
+  function findFieldAt(r, c, editOnly) {
+    if (!screen) return -1;
+    return screen.fields.findIndex(f => (!editOnly || isEditable(f)) && f.row === r && c >= f.col && c < f.col + f.len);
+  }
+
+  function applyWireObject(obj) {
+    wireLog.value = JSON.stringify(obj);
+    wireRev.textContent = 'Rev #' + (++rev);
+
+    if (obj.type === 'error') {
+      inhibited = false;
+      oiaStatus.textContent = 'ERR';
+      oiaStatus.className = 'pill err';
+      oiaBanner.textContent = obj.message || 'Host error';
+      recordResultError(obj.message || 'Host error');
+      return;
+    }
+    if (obj.type === 'exit') {
+      inhibited = true;
+      oiaStatus.textContent = 'SIGNOFF';
+      oiaStatus.className = 'pill locked';
+      oiaBanner.textContent = `Session ended (${obj.reason || 'status ' + (obj.status || 0)})`;
+      recordResultExit(obj);
+      return;
+    }
+    if (obj.type && obj.type !== 'screen') return;
+
+    const rows = obj.rows || 24;
+    const cols = obj.cols || 80;
+    screen = {
+      op: obj.op || 'exfmt',
+      format: obj.format || '',
+      rows, cols,
+      lines: (obj.lines || []).slice(0, rows).map(pad80),
+      line_attrs: Array.isArray(obj.line_attrs) ? obj.line_attrs : null,
+      spans: Array.isArray(obj.spans) ? obj.spans : [],
+      fields: (obj.fields || []).map(f => ({
+        ...f,
+        value: (f.value || '').slice(0, f.len || 0),
+        originalValue: (f.value || '').slice(0, f.len || 0),
+        modified: false
+      })),
+      keys: obj.keys || [],
+      oia: obj.oia || { system: 'LINUXIBMI', format: obj.format || '', status: 'INPUT_READY', cursor_row: 1, cursor_col: 1, ind_on: [] }
+    };
+    while (screen.lines.length < screen.rows) screen.lines.push(pad80(''));
+
+    inhibited = (screen.op === 'write' || screen.oia.status === 'DISPLAY');
+    curRow = screen.oia.cursor_row || 1;
+    curCol = screen.oia.cursor_col || 1;
+    activeFieldIdx = findFieldAt(curRow, curCol, true);
+    if (activeFieldIdx < 0) {
+      activeFieldIdx = screen.fields.findIndex(isEditable);
+      if (activeFieldIdx >= 0) {
+        curRow = screen.fields[activeFieldIdx].row;
+        curCol = screen.fields[activeFieldIdx].col;
+      }
+    }
+    recordResultScreen(screen);
+    scanClickableFkeys();
+    renderDynamicKeys();
+    updateOia();
+    draw();
+  }
+
+  function renderDynamicKeys() {
+    dynamicKeysEl.innerHTML = '';
+    if (!screen || !screen.keys) return;
+    const standard = new Set(['F3', 'F4', 'F9', 'F12']);
+    for (const k of screen.keys) {
+      if (standard.has(k.name)) continue;
+      const b = document.createElement('button');
+      b.className = 'q-aid';
+      b.textContent = k.text ? `${k.name} ${k.text}` : k.name;
+      b.disabled = !k.active;
+      b.onclick = () => { sendAid(k.name); canvas.focus(); };
+      dynamicKeysEl.appendChild(b);
+    }
+  }
+
+  function updateOia() {
+    if (!screen) return;
+    const st = screen.oia.status || 'INPUT_READY';
+    oiaSys.textContent = screen.oia.system || 'LINUXIBMI';
+    oiaStatus.textContent = st === 'INPUT_READY' ? 'READY' : st;
+    oiaStatus.className = 'pill' + (st.includes('ERR') ? ' err' : (inhibited || st.includes('SYSTEM') || st === 'DISCONNECTED' ? ' locked' : ''));
+    oiaIns.style.display = insertMode ? 'inline-block' : 'none';
+    oiaFmt.textContent = screen.oia.format || screen.format || '5250';
+    oiaInd.textContent = (screen.oia.ind_on && screen.oia.ind_on.length)
+      ? 'IN:' + screen.oia.ind_on.map(pad2).join(',') : '';
+    if (screen.oia.message) oiaBanner.textContent = screen.oia.message;
+    oiaMode.textContent = mode;
+    oiaCursor.textContent = `${pad2(curRow)}/${pad2(curCol)}`;
+    oiaDims.textContent = `${screen.rows}x${screen.cols}`;
+  }
+
+  function buildInputPayload(aid) {
+    const fields = {};
+    const sflMap = new Map();
+    for (const f of screen.fields) {
+      if (!isEditable(f) || (!f.modified && f.value === f.originalValue)) continue;
+      if (f.sfl_rrn > 0) {
+        if (!sflMap.has(f.sfl_rrn)) sflMap.set(f.sfl_rrn, {});
+        sflMap.get(f.sfl_rrn)[f.name] = f.value;
+      } else {
+        fields[f.name] = f.value;
+      }
+    }
+    const msg = { type: 'input', aid, fields };
+    if (sflMap.size > 0) {
+      msg.sfl = Array.from(sflMap.entries()).map(([rrn, flds]) => ({ rrn, fields: flds }));
+    }
+    return msg;
+  }
+
+  function findCommandLineField() {
+    if (!screen) return -1;
+    const byName = screen.fields.findIndex(f =>
+      isEditable(f) && !(f.sfl_rrn > 0) && /^(CMD|CMDLINE)$/i.test(f.name || '')
+    );
+    if (byName >= 0) return byName;
+    return screen.fields.findIndex(f => {
+      if (!isEditable(f) || f.sfl_rrn > 0) return false;
+      const ln = screen.lines[f.row - 1] || '';
+      const arrowIdx = ln.indexOf('===>');
+      return arrowIdx >= 0 && f.col >= arrowIdx + 4;
+    });
+  }
+
+  // Pure 5250 wire protocol quick-launch: types command into current command line
+  // field and submits Enter (PDM/Work With) or F4 (Compile Prompt).
+  function launchCommand(cmdText, promptWithF4) {
+    if (!screen || !cmdText) return;
+    if (inhibited && mode !== 'DEMO') return;
+    const cmd = cmdText.trim();
+    if (!cmd) return;
+    const idx = findCommandLineField();
+    if (idx < 0) {
+      oiaBanner.textContent = `No command line (===>) on current screen for ${cmd} — press F3/F12 first`;
+      updateOia();
+      return;
+    }
+    const f = screen.fields[idx];
+    f.value = cmd.slice(0, f.len);
+    f.modified = true;
+    activeFieldIdx = idx;
+    curRow = f.row;
+    curCol = f.col + Math.min(f.value.length, Math.max(0, f.len - 1));
+    sendAid(promptWithF4 ? 'F4' : 'Enter');
+  }
+
+  function sendAid(aid) {
+    if (!screen) return;
+    if (inhibited && mode !== 'DEMO') return;
+    const effectiveAid = (aid || 'Enter').trim() || 'Enter';
+    recordSubmit(screen, effectiveAid);
+    const payload = buildInputPayload(effectiveAid);
+    if (mode === 'DEMO') {
+      const cur = demoStack[demoStack.length - 1];
+      const cmdVal = (payload.fields.CMD || '').trim().toUpperCase();
+      if (effectiveAid === 'F4' && cmdVal) {
+        applyWireObject(buildDemoScreen(cur, `F4 Prompt dispatched for '${cmdVal}' — connect to ibmitermd or PUB400 for live prompt`));
+        return;
+      }
+      if (effectiveAid === 'F3' || effectiveAid === 'F12') {
+        if (demoStack.length > 1) {
+          demoStack.pop();
+          applyWireObject(buildDemoScreen(demoStack[demoStack.length - 1], `Returned via ${effectiveAid}.`));
+        } else {
+          applyWireObject(buildDemoScreen('MAIN', 'Use option 90 or type SIGNOFF to sign off.'));
+        }
+        return;
+      }
+      if (cmdVal === 'GO MAIN' || cmdVal === 'MAIN') {
+        demoStack = ['MAIN'];
+        applyWireObject(buildDemoScreen('MAIN', 'IBM i Main Menu refreshed.'));
+        return;
+      }
+      if (cmdVal === 'WRKLIBPDM' || (cur === 'MAIN' && cmdVal === '1')) {
+        if (cur !== 'WRKLIBPDM') demoStack.push('WRKLIBPDM');
+        applyWireObject(buildDemoScreen('WRKLIBPDM'));
+        return;
+      }
+      if (cmdVal === 'WRKOBJPDM' || (cur === 'MAIN' && cmdVal === '2')) {
+        if (cur !== 'WRKOBJPDM') demoStack.push('WRKOBJPDM');
+        applyWireObject(buildDemoScreen('WRKOBJPDM'));
+        return;
+      }
+      if (cmdVal) {
+        applyWireObject(buildDemoScreen(cur, `Demo command '${cmdVal}' sent via 5250 ${effectiveAid} — connect to ibmitermd :8080 for live execution`));
+        return;
+      }
+      if (cur === 'WRKLIBPDM') {
+        const opt = (payload.sfl || []).find(r => r.fields.OPT && r.fields.OPT.trim() === '12');
+        if (opt) { demoStack.push('WRKOBJPDM'); applyWireObject(buildDemoScreen('WRKOBJPDM', `Opened library RRN ${opt.rrn} via option 12`)); return; }
+      }
+      applyWireObject(buildDemoScreen(cur, `Demo: ${effectiveAid} -> ${JSON.stringify(payload)}`));
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload) + '\n');
+      wireLog.value = JSON.stringify(payload);
+      inhibited = true;
+      screen.oia.status = 'X SYSTEM';
+      updateOia();
+      draw();
+    }
+  }
+
+  function resizeCanvas() {
+    const stage = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(640, Math.floor(stage.width - 12));
+    const h = Math.max(400, Math.floor(stage.height - 12));
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Reserve ~24px at bottom of canvas for authentic in-screen 5250 OIA separator line
+    const gridAvailH = h - 30;
+    const fontPx = Math.max(11, Math.min(23, Math.floor(Math.min((gridAvailH - 16) / 24 * 0.78, (w - 28) / 80 / 0.61))));
+    ctx.font = `${fontPx}px "JetBrains Mono", "Cascadia Mono", Consolas, "Adwaita Mono", "Liberation Mono", ui-monospace, monospace`;
+    const cellW = ctx.measureText('M').width;
+    const cellH = Math.ceil(fontPx * 1.30);
+    const gw = cellW * 80, gh = cellH * 24;
+    const ox = Math.floor((w - gw) / 2);
+    const oy = Math.floor((gridAvailH - gh) / 2);
+    metrics = { cellW, cellH, fontPx, ox, oy, gw, gh, w, h, oiaY: oy + gh + 6 };
+    draw();
+  }
+
+  function draw() {
+    if (!screen) return;
+    const pal = PALETTES[themeKey];
+    const { cellW, cellH, ox, oy, gw, fontPx, w, h, oiaY } = metrics;
+    const fontFamily = `"JetBrains Mono", "Cascadia Mono", Consolas, "Adwaita Mono", "Liberation Mono", ui-monospace, monospace`;
+
+    ctx.fillStyle = pal.screenBg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 1. Editable field wells, reverse backgrounds, and full-width crisp underlines
+    screen.fields.forEach((f, idx) => {
+      if (f.row < 1 || f.row > screen.rows || f.col < 1 || f.len <= 0) return;
+      const x = ox + (f.col - 1) * cellW;
+      const y = oy + (f.row - 1) * cellH;
+      const fw = Math.min(f.len, screen.cols - (f.col - 1)) * cellW;
+      const focused = idx === activeFieldIdx && isEditable(f);
+      const revImg = isReverseAttr(f);
+
+      if (revImg) {
+        ctx.fillStyle = colorFromNameOrByte(f.attr, pal) || pal.green;
+        ctx.fillRect(x, y + 1, fw, cellH - 2);
+      } else if (isEditable(f)) {
+        ctx.fillStyle = focused ? pal.fieldFocusBg : pal.fieldBg;
+        ctx.fillRect(x, y + 1, fw, cellH - 2);
+        if (f.underline !== false) {
+          ctx.fillStyle = focused ? pal.fieldFocusUnderline : pal.fieldUnderline;
+          ctx.fillRect(x, y + cellH - (focused ? 2 : 1.5), fw, focused ? 2 : 1.5);
+        }
+      }
+    });
+
+    // 2. Base 24x80 character matrix with authentic 5250 colors
+    ctx.textBaseline = 'top';
+    for (let r = 0; r < screen.rows; r++) {
+      const y = oy + r * cellH + 2;
+      const ln = screen.lines[r] || '';
+      const rowCol = inferRowColor(r + 1, ln, pal);
+      ctx.font = `${r === 0 ? '700 ' : ''}${fontPx}px ${fontFamily}`;
+      ctx.fillStyle = rowCol;
+
+      // Highlight right-hand System: / date metadata on row 1 in turquoise
+      for (let c = 0; c < screen.cols; c++) {
+        const ch = ln[c];
+        if (!ch || ch === ' ') continue;
+        if (r === 0 && c >= 60 && !(screen.line_attrs && screen.line_attrs[0])) {
+          ctx.fillStyle = pal.turquoise;
+        } else {
+          ctx.fillStyle = rowCol;
+        }
+        ctx.fillText(ch, ox + c * cellW, y);
+      }
+    }
+
+    // 2b. Paint fine-grained additive spans[] overrides (row, col, len, attr, underline, reverse)
+    if (Array.isArray(screen.spans) && screen.spans.length > 0) {
+      for (const sp of screen.spans) {
+        const sr = sp.row | 0, sc = sp.col | 0, slen = sp.len | 0;
+        if (sr < 1 || sr > screen.rows || sc < 1 || slen <= 0) continue;
+        const maxLen = Math.min(slen, screen.cols - (sc - 1));
+        const sx = ox + (sc - 1) * cellW;
+        const sy = oy + (sr - 1) * cellH;
+        const sw = maxLen * cellW;
+        const spColor = colorFromNameOrByte(sp.attr, pal) || pal.green;
+        const spRev = isReverseAttr(sp);
+
+        ctx.fillStyle = spRev ? spColor : pal.screenBg;
+        ctx.fillRect(sx, sy + 1, sw, cellH - 2);
+        if (sp.underline) {
+          ctx.fillStyle = spRev ? pal.screenBg : spColor;
+          ctx.fillRect(sx, sy + cellH - 1.5, sw, 1.5);
+        }
+        const ln = screen.lines[sr - 1] || '';
+        ctx.font = `${(sp.attr === 'white' || sp.attr === 'hi' || sp.attr === '0x22') ? '700 ' : ''}${fontPx}px ${fontFamily}`;
+        ctx.fillStyle = spRev ? pal.screenBg : spColor;
+        for (let k = 0; k < maxLen; k++) {
+          const ch = ln[sc - 1 + k];
+          if (ch && ch !== ' ') ctx.fillText(ch, sx + k * cellW, sy + 2);
+        }
+      }
+    }
+
+    // 3. Re-paint styled fields (editable values, HI, reverse, non-display bullets)
+    screen.fields.forEach((f, idx) => {
+      if (f.row < 1 || f.row > screen.rows || f.col < 1 || f.len <= 0) return;
+      const x = ox + (f.col - 1) * cellW;
+      const y = oy + (f.row - 1) * cellH;
+      const maxLen = Math.min(f.len, screen.cols - (f.col - 1));
+      const revImg = isReverseAttr(f);
+      const focused = idx === activeFieldIdx && isEditable(f);
+
+      if (!revImg && isEditable(f)) {
+        ctx.fillStyle = focused ? pal.fieldFocusBg : pal.screenBg;
+        ctx.fillRect(x, y + 1, maxLen * cellW, cellH - 3.5);
+        if (focused) {
+          ctx.fillStyle = pal.fieldFocusBg;
+          ctx.fillRect(x, y + 1, maxLen * cellW, cellH - 3.5);
+        }
+      }
+
+      const explicitColor = colorFromNameOrByte(f.attr, pal);
+      ctx.font = `${(f.attr === 'white' || f.attr === '0x22') ? '700 ' : ''}${fontPx}px ${fontFamily}`;
+      ctx.fillStyle = revImg ? pal.screenBg : (f.hidden ? '#64748b' : (explicitColor || (isEditable(f) ? pal.fieldText : pal.green)));
+
+      const val = f.value || '';
+      for (let k = 0; k < val.length && k < maxLen; k++) {
+        const ch = f.hidden ? '\u2022' : val[k];
+        if (ch !== ' ') ctx.fillText(ch, x + k * cellW, y + 2);
+      }
+    });
+
+    // 4. Blinking 5250 cursor
+    if (cursorOn) {
+      const cx = ox + (curCol - 1) * cellW;
+      const cy = oy + (curRow - 1) * cellH;
+      const col = inhibited ? pal.yellow : pal.cursor;
+      if (insertMode) {
+        ctx.fillStyle = col;
+        ctx.fillRect(cx, cy + 2, 2.5, cellH - 4);
+        ctx.fillRect(cx, cy + cellH - 2.5, cellW, 2);
+      } else {
+        ctx.fillStyle = inhibited ? 'rgba(255,225,77,0.40)' : pal.cursorAlpha;
+        ctx.fillRect(cx, cy + 1, cellW, cellH - 2);
+        ctx.fillStyle = col;
+        ctx.fillRect(cx, cy + cellH - 2.5, cellW, 2.5);
+      }
+    }
+
+    // 5. Authentic 5250 in-canvas OIA horizontal rule & status markers
+    ctx.fillStyle = pal.oiaRule;
+    ctx.fillRect(ox, oiaY, gw, 1.5);
+    ctx.font = `700 ${Math.max(10, fontPx - 3)}px ${fontFamily}`;
+    const oiaTextY = oiaY + 5;
+    ctx.fillStyle = pal.oiaText;
+    ctx.fillText('4-001', ox, oiaTextY);
+    ctx.fillStyle = inhibited ? pal.yellow : pal.turquoise;
+    ctx.fillText(inhibited ? 'X SYSTEM' : (screen.oia.system || 'LINUXIBMI'), ox + cellW * 8, oiaTextY);
+    if (insertMode) {
+      ctx.fillStyle = pal.white;
+      ctx.fillText('INS', ox + cellW * 44, oiaTextY);
+    }
+    const posStr = `${pad2(curRow)}/${pad2(curCol)}`;
+    ctx.fillStyle = pal.white;
+    ctx.fillText(posStr, ox + gw - cellW * posStr.length, oiaTextY);
+  }
+
+  function stepField(dir) {
+    const n = screen.fields.length;
+    if (!n) return;
+    let start = activeFieldIdx >= 0 ? (activeFieldIdx + dir + n) % n : 0;
+    for (let i = 0; i < n; i++) {
+      const idx = (start + i * dir + n) % n;
+      if (isEditable(screen.fields[idx])) {
+        activeFieldIdx = idx;
+        curRow = screen.fields[idx].row;
+        curCol = screen.fields[idx].col;
+        updateOia(); draw(); return;
+      }
+    }
+  }
+
+  function eraseToEndOfField() {
+    if (inhibited || activeFieldIdx < 0) return;
+    const f = screen.fields[activeFieldIdx];
+    const off = Math.max(0, Math.min(f.len, curCol - f.col));
+    f.value = f.value.slice(0, off);
+    f.modified = true;
+    stepField(1);
+    updateOia(); draw();
+  }
+
+  function resetInputOrError() {
+    if (mode === 'DEMO') {
+      inhibited = false;
+      if (screen) screen.oia.status = 'INPUT_READY';
+    }
+    if (activeFieldIdx >= 0 && !inhibited) {
+      const f = screen.fields[activeFieldIdx];
+      f.value = f.originalValue;
+      f.modified = false;
+      curCol = f.col;
+    }
+    oiaBanner.textContent = 'Input reset.';
+    updateOia(); draw();
+  }
+
+  function cellFromMouse(e) {
+    const r = canvas.getBoundingClientRect();
+    const col1 = Math.max(1, Math.min(80, Math.floor((e.clientX - r.left - metrics.ox) / metrics.cellW) + 1));
+    const row1 = Math.max(1, Math.min(24, Math.floor((e.clientY - r.top - metrics.oy) / metrics.cellH) + 1));
+    return { row1, col1 };
+  }
+
+  canvas.addEventListener('mousemove', (e) => {
+    const { row1, col1 } = cellFromMouse(e);
+    canvas.classList.toggle('link-hover', !!findFkeyAt(row1, col1));
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    canvas.focus();
+    const { row1, col1 } = cellFromMouse(e);
+    const fk = findFkeyAt(row1, col1);
+    if (fk) {
+      e.preventDefault();
+      sendAid(fk.aid);
+      return;
+    }
+    curRow = row1; curCol = col1;
+    activeFieldIdx = findFieldAt(curRow, curCol, true);
+    updateOia(); draw();
+  });
+
+  // Double-click any subfile row to auto-fill 12 (Work with) or 5 (Display) and submit!
+  canvas.addEventListener('dblclick', (e) => {
+    if (!screen || inhibited) return;
+    const { row1 } = cellFromMouse(e);
+    const optField = screen.fields.find(f => isEditable(f) && f.row === row1 && (f.sfl_rrn > 0 || /^OPT/i.test(f.name)));
+    if (!optField) return;
+    const screenText = screen.lines.join('\n');
+    const defaultOpt = (/\b12=Work with/i.test(screenText) && (screen.format === 'WRKLIBPDM' || !/\b5=Display/i.test(screenText)))
+      ? '12'
+      : (/\b12=Work with/i.test(screenText) && /WRKLIBPDM/i.test(screenText) ? '12' : '5');
+    optField.value = defaultOpt.slice(0, optField.len);
+    optField.modified = true;
+    sendAid('Enter');
+  });
+
+  canvas.addEventListener('keydown', (e) => {
+    if (!screen) return;
+    if (/^F([1-9]|1[0-2])$/.test(e.key)) {
+      e.preventDefault();
+      const base = parseInt(e.key.slice(1), 10);
+      sendAid('F' + (e.shiftKey ? base + 12 : base));
+      return;
+    }
+    if (e.code === 'ControlRight' || (e.ctrlKey && (e.key === 'Enter' || e.key === 'e' || e.key === 'E'))) {
+      e.preventDefault();
+      eraseToEndOfField();
+      return;
+    }
+    if (e.key === 'Escape' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) {
+      e.preventDefault();
+      resetInputOrError();
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); sendAid('Enter'); return; }
+    if (e.key === 'PageUp' || e.key === 'PageDown') { e.preventDefault(); sendAid(e.key); return; }
+    if (e.key === 'Tab') { e.preventDefault(); stepField(e.shiftKey ? -1 : 1); return; }
+    if (e.key === 'Insert') { e.preventDefault(); insertMode = !insertMode; updateOia(); draw(); return; }
+    if (e.key === 'Home') {
+      e.preventDefault();
+      if (activeFieldIdx >= 0) curCol = screen.fields[activeFieldIdx].col;
+      updateOia(); draw(); return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      if (activeFieldIdx >= 0) {
+        const f = screen.fields[activeFieldIdx];
+        curCol = f.col + Math.min(f.value.trimEnd().length, Math.max(0, f.len - 1));
+      }
+      updateOia(); draw(); return;
+    }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); curCol = Math.max(1, curCol - 1); activeFieldIdx = findFieldAt(curRow, curCol, true); updateOia(); draw(); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); curCol = Math.min(80, curCol + 1); activeFieldIdx = findFieldAt(curRow, curCol, true); updateOia(); draw(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); curRow = Math.max(1, curRow - 1); activeFieldIdx = findFieldAt(curRow, curCol, true); updateOia(); draw(); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); curRow = Math.min(24, curRow + 1); activeFieldIdx = findFieldAt(curRow, curCol, true); updateOia(); draw(); return; }
+    if (inhibited) return;
+
+    if (activeFieldIdx < 0) activeFieldIdx = findFieldAt(curRow, curCol, true);
+    if (activeFieldIdx < 0) return;
+    const f = screen.fields[activeFieldIdx];
+    const off = Math.max(0, Math.min(f.len - 1, curCol - f.col));
+
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      if (curCol > f.col) {
+        const del = curCol - f.col - 1;
+        f.value = f.value.slice(0, del) + f.value.slice(del + 1);
+        f.modified = true; curCol--; updateOia(); draw();
+      }
+      return;
+    }
+    if (e.key === 'Delete') {
+      e.preventDefault();
+      if (off < f.value.length) {
+        f.value = f.value.slice(0, off) + f.value.slice(off + 1);
+        f.modified = true; updateOia(); draw();
+      }
+      return;
+    }
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      let v = f.value.padEnd(off, ' ');
+      v = insertMode
+        ? (v.slice(0, off) + e.key + v.slice(off)).slice(0, f.len)
+        : (v.slice(0, off) + e.key + v.slice(off + 1)).slice(0, f.len);
+      f.value = v; f.modified = true;
+      if (off + 1 >= f.len) { stepField(1); } else { curCol = f.col + off + 1; updateOia(); draw(); }
+    }
+  });
+
+  // Prevent browser F1/F3/F4/F5/F12 hijack when terminal is active
+  window.addEventListener('keydown', (e) => {
+    if (recModal.classList.contains('open')) {
+      if (e.key === 'Escape') { e.preventDefault(); closeRecModal(); }
+      return;
+    }
+    if (document.activeElement === wsUrlEl || document.activeElement === apiTokenEl) return;
+    if (/^F([1-9]|1[0-2])$/.test(e.key)) {
+      e.preventDefault();
+      if (document.activeElement !== canvas) {
+        const base = parseInt(e.key.slice(1), 10);
+        sendAid('F' + (e.shiftKey ? base + 12 : base));
+        canvas.focus();
+      }
+    }
+  });
+
+  function setConnectUi(active) {
+    btnConnect.textContent = active ? 'Disconnect' : 'Connect';
+    btnConnect.classList.toggle('active', active);
+  }
+
+  function disconnectWs(sendQuit) {
+    if (!ws) { setConnectUi(false); return; }
+    const sock = ws;
+    ws = null;
+    try {
+      if (sendQuit && sock.readyState === WebSocket.OPEN) sock.send('{"type":"quit"}\n');
+      sock.close();
+    } catch (_) {}
+    setConnectUi(false);
+    if (mode === 'WS/NDJSON') {
+      inhibited = true;
+      if (screen) screen.oia.status = 'DISCONNECTED';
+      oiaBanner.textContent = 'WebSocket disconnected.';
+      updateOia(); draw();
+    }
+  }
+
+  function toBase64Url(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function buildWsProtocols() {
+    const tok = (apiTokenEl && apiTokenEl.value) ? apiTokenEl.value.trim() : '';
+    return tok ? ['ibmi5250', 'ibmi-auth-b64u.' + toBase64Url(tok)] : ['ibmi5250'];
+  }
+
+  function connectWs(targetUrl) {
+    const rawUrl = (targetUrl || wsUrlEl.value || '').trim();
+    if (!rawUrl) return;
+    const protocols = buildWsProtocols();
+    disconnectWs(false);
+    mode = 'WS/NDJSON';
+    btnDemo.classList.remove('active');
+    setConnectUi(true);
+    inhibited = true;
+    if (screen) screen.oia.status = 'X SYSTEM';
+    oiaBanner.textContent = 'Connecting to ' + rawUrl + ' ...';
+    updateOia(); draw();
+    try {
+      const sock = new WebSocket(rawUrl, protocols);
+      ws = sock;
+      sock.onopen = () => {
+        if (ws !== sock) return;
+        oiaBanner.textContent = 'Connected to ' + rawUrl;
+        setConnectUi(true);
+        sock.send('{"type":"snapshot"}\n');
+      };
+      sock.onmessage = (ev) => {
+        if (ws !== sock) return;
+        for (const line of String(ev.data).split('\n')) {
+          if (line.trim()) {
+            try { applyWireObject(JSON.parse(line)); } catch (_) {}
+          }
+        }
+      };
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
+        setConnectUi(false);
+        inhibited = true;
+        if (screen) screen.oia.status = 'DISCONNECTED';
+        oiaBanner.textContent = 'WebSocket disconnected.';
+        updateOia(); draw();
+      };
+      sock.onerror = () => {
+        if (ws !== sock) return;
+        oiaBanner.textContent = 'WebSocket error on ' + url + ' (check ibmitermd --http 8080 or click Demo).';
+      };
+    } catch (err) {
+      ws = null;
+      setConnectUi(false);
+      oiaBanner.textContent = String(err);
+    }
+    canvas.focus();
+  }
+
+  btnConnect.onclick = () => {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      disconnectWs(true);
+      canvas.focus();
+    } else {
+      connectWs(wsUrlEl.value);
+    }
+  };
+  wsUrlEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); connectWs(wsUrlEl.value); }
+  });
+  if (apiTokenEl) {
+    apiTokenEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); connectWs(wsUrlEl.value); }
+    });
+  }
+  btnDemo.onclick = () => {
+    disconnectWs(false);
+    mode = 'DEMO'; demoStack = ['MAIN'];
+    btnDemo.classList.add('active');
+    applyWireObject(buildDemoScreen('MAIN'));
+    canvas.focus();
+  };
+  btnTheme.onclick = () => {
+    themeKey = (themeKey === 'classic') ? 'acs' : 'classic';
+    applyTheme();
+    canvas.focus();
+  };
+  btnToggleBar.onclick = () => {
+    const collapsed = quickBar.classList.toggle('collapsed');
+    btnToggleBar.innerHTML = collapsed ? 'Toolbar &#9662;' : 'Toolbar &#9652;';
+    resizeCanvas();
+    canvas.focus();
+  };
+  document.getElementById('btnSnap').onclick = () => {
+    if (mode === 'DEMO') applyWireObject(buildDemoScreen(demoStack[demoStack.length - 1], 'Snapshot refreshed.'));
+    else if (ws && ws.readyState === WebSocket.OPEN) ws.send('{"type":"snapshot"}\n');
+    canvas.focus();
+  };
+  document.getElementById('btnCopy').onclick = () => {
+    if (screen && navigator.clipboard) navigator.clipboard.writeText(screen.lines.join('\n'));
+    canvas.focus();
+  };
+  document.getElementById('btnWire').onclick = (e) => {
+    wireDrawer.classList.toggle('open');
+    e.currentTarget.classList.toggle('active');
+    resizeCanvas();
+    canvas.focus();
+  };
+
+  btnRec.onclick = () => {
+    recorder.active = !recorder.active;
+    if (!recorder.active) recorder.pendingIdx = -1;
+    oiaBanner.textContent = recorder.active
+      ? 'Recording 5250 session — every submit & resulting screen will be captured.'
+      : `Recording stopped (${recorder.steps.length} steps captured).`;
+    updateRecorderUi();
+    canvas.focus();
+  };
+  btnExport.onclick = (e) => {
+    e.stopPropagation();
+    if (recorder.steps.length === 0) return;
+    exportMenu.classList.toggle('open');
+  };
+  document.addEventListener('click', (e) => {
+    if (!exportMenu.contains(e.target) && e.target !== btnExport) {
+      exportMenu.classList.remove('open');
+    }
+  });
+  document.getElementById('btnExportScript').onclick = () => {
+    exportMenu.classList.remove('open');
+    downloadRecording('script');
+    canvas.focus();
+  };
+  document.getElementById('btnExportNdjson').onclick = () => {
+    exportMenu.classList.remove('open');
+    downloadRecording('ndjson');
+    canvas.focus();
+  };
+  document.getElementById('btnPreviewRec').onclick = () => openRecModal('script');
+  document.getElementById('btnClearRec').onclick = () => {
+    exportMenu.classList.remove('open');
+    recorder.steps = [];
+    recorder.pendingIdx = -1;
+    oiaBanner.textContent = 'Recorded session cleared.';
+    updateRecorderUi();
+    canvas.focus();
+  };
+  tabScript.onclick = () => { recorder.previewFmt = 'script'; renderRecModal(); };
+  tabNdjson.onclick = () => { recorder.previewFmt = 'ndjson'; renderRecModal(); };
+  document.getElementById('btnModalCopy').onclick = () => {
+    const txt = recPreviewText.value;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => {
+        recModalStatus.textContent = `Copied ${recorder.previewFmt} to clipboard (${txt.length} chars).`;
+      }).catch(() => {
+        recPreviewText.select();
+        document.execCommand('copy');
+        recModalStatus.textContent = `Copied ${recorder.previewFmt} to clipboard.`;
+      });
+    } else {
+      recPreviewText.select();
+      document.execCommand('copy');
+      recModalStatus.textContent = `Copied ${recorder.previewFmt} to clipboard.`;
+    }
+  };
+  document.getElementById('btnModalDownload').onclick = () => downloadRecording(recorder.previewFmt);
+  document.getElementById('btnModalClose').onclick = closeRecModal;
+  recModal.addEventListener('click', (e) => { if (e.target === recModal) closeRecModal(); });
+
+  quickBar.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.promptCmd) { launchCommand(btn.dataset.promptCmd, true); canvas.focus(); }
+    else if (btn.dataset.cmd) { launchCommand(btn.dataset.cmd, false); canvas.focus(); }
+    else if (btn.dataset.aid) { sendAid(btn.dataset.aid); canvas.focus(); }
+  });
+
+  window.addEventListener('resize', resizeCanvas);
+  setInterval(() => { cursorOn = !cursorOn; draw(); }, 530);
+
+  updateRecorderUi();
+  applyWireObject(buildDemoScreen('MAIN'));
+  applyTheme();
+  resizeCanvas();
+
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    const qs = new URLSearchParams(location.search);
+    const urlTok = qs.get('token');
+    if (urlTok && apiTokenEl) {
+      apiTokenEl.value = urlTok;
+      try {
+        qs.delete('token');
+        const cleanQs = qs.toString();
+        history.replaceState(null, '', location.pathname + (cleanQs ? '?' + cleanQs : '') + location.hash);
+      } catch (_) {}
+    }
+    const autoWs = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    wsUrlEl.value = autoWs;
+    connectWs(autoWs);
+  } else {
+    canvas.focus();
+  }
+})();
+</script>
+</body>
+</html>

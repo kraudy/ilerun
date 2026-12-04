@@ -1,0 +1,24 @@
+# Task 168 _QRNX_DT_CVT native-evidence rows.
+# name	in-format	in-data	out-format	options	expected	evidence
+#
+# ISO copy: the three *inzsr calls at 0x7f30/0x7fe4/0x8098 copy the module
+# constant at r28+0x730 ("1940-01-01") into static+0x190/+0x170/+0x180.  The
+# source descriptor and pointer are the r5 window of occurrence lr 0x7f34;
+# the destination descriptor and pointer are the r5 window of occurrence lr
+# 0x809c; the options word is occurrence lr 0x7fe8.  Expected bytes are the
+# static response at +0x180 (the third call's destination).
+iso-copy-180	000100030000000a6000000000000000	f1f9f4f060f0f160f0f1	000100030000000a6000000000000000	0100000000000000	f1f9f4f060f0f160f0f1	recording.json ord202-PEP _QRNX_DT_CVT occurrences lr 0x7f34/0x7fe8/0x809c; response +0x180; object r28+0x730
+#
+# Numeric to ISO: the call at 0x62bc converts the eight zoned digits derived
+# from ORDATE to the *ISO date written to static+0x190 (the caller copies
+# r31-176 there at 0x62c4).  The source and destination descriptors are the
+# module constants at r28+0x400/+0x410; the input value is the probe's
+# ORDATE 20261108 (runtime_dumps/2026-11-09/ord202y/README.md); expected
+# bytes are the call-site rule response at +0x190.
+numeric-to-iso-190	0001000300000008ff00000000000000	f2f0f2f6f1f1f0f8	000100030000000a0000000000000000	0100000000000000	f2f0f2f660f1f160f0f8	recording.json _QRNX_DT_CVT@0x62bc response +0x190; ord202y README ORDATE 20261108
+#
+# The other two *inzsr calls use the same source and format pair but write
+# static+0x190 (lr 0x7f34) and static+0x170 (lr 0x7fe8); their bytes are the
+# same module constant in the import response.
+iso-copy-190	000100030000000a6000000000000000	f1f9f4f060f0f160f0f1	000100030000000a6000000000000000	0100000000000000	f1f9f4f060f0f160f0f1	recording.json ord202-PEP occurrence lr 0x7f34; response +0x190
+iso-copy-170	000100030000000a6000000000000000	f1f9f4f060f0f160f0f1	000100030000000a6000000000000000	0100000000000000	f1f9f4f060f0f160f0f1	recording.json ord202-PEP occurrence lr 0x7fe8; response +0x170

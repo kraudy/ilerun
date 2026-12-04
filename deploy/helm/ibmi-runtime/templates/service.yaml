@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ibmi-runtime.fullname" . }}
+  labels:
+    {{- include "ibmi-runtime.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "ibmi-runtime.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.ports.http }}
+      targetPort: http
+      protocol: TCP
+    - name: ndjson
+      port: {{ .Values.service.ports.ndjson }}
+      targetPort: ndjson
+      protocol: TCP
+    - name: tn5250
+      port: {{ .Values.service.ports.tn5250 }}
+      targetPort: tn5250
+      protocol: TCP

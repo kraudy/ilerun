@@ -1,0 +1,167 @@
+name: Build, Test, and Push GHCR Images
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile'
+      - 'Dockerfile.db'
+      - 'Dockerfile.nginx'
+      - 'docker-compose.yml'
+      - 'docker-compose.test.yml'
+      - '.dockerignore'
+      - 'init-pg.sql'
+      - 'c/Makefile'
+      - 'c/include/**'
+      - 'c/src/**'
+      - 'c/tests/**'
+      - 'decompile/**'
+      - 'ui/web/acs5250.html'
+      - 'deploy/**'
+      - '.github/workflows/build-and-push.yml'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+
+concurrency:
+  group: ghcr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: ibmi
+          POSTGRES_USER: ibmi
+          POSTGRES_PASSWORD: ibmi
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ibmi -d ibmi"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & verification toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc clang make jq xxd libpq5 postgresql-client
+
+      - name: Build all targets & verify zero-Python + zero-ppc_ boundary
+        run: |
+          make -C c -j"$(nproc)" all
+          make -C c no-python
+          test "$(nm -g c/build/libibmi.a | grep -Ec ' [TD] ppc_')" -eq 0
+          make -C decompile check
+          sh c/tests/k8s_manifest_test.sh
+
+      - name: Verify Clang -O2 -D_FORTIFY_SOURCE=3 clean build
+        run: |
+          make -C c -j"$(nproc)" BUILD=build-clang CC=clang \
+            CFLAGS="-O2 -D_FORTIFY_SOURCE=3 -std=c11 -Wall -Wextra -Werror" \
+            build-clang/libibmi.a build-clang/ibmilib build-clang/ibmitermd \
+            build-clang/ibmic build-clang/ppcrun
+          rm -rf c/build-clang
+
+      - name: Run MIT unit, compiler, runtime, and clean-room oracle gates
+        run: |
+          make -C c -j"$(nproc)" \
+            test-negative \
+            json-test sha-test bitset-test machine-mem abi-runtime-test \
+            service-dispatch-test service-dispatch-negative tracecmp-negative \
+            instruction-focus known-eq-test record-store \
+            step2-test step3a-test step3b-test step3c-test step4-test \
+            step5-test step6-test step8-test step9-test step10-test \
+            step11-test step12-test step13-test step14-test step15-test \
+            step16-test step17-test step18-test step19-test step20-test \
+            step21-test step22-test step23-test fuzz-cleanroom
+
+      - name: Run live PostgreSQL 18 least-privilege, concurrency, collation & SQL gate
+        env:
+          IBMI_PG_ADMIN_CONNINFO: host=127.0.0.1 port=5432 dbname=ibmi user=ibmi password=ibmi sslmode=disable
+          IBMI_PG_CONNINFO: host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app password=ibmi_app sslmode=disable
+        run: |
+          psql "$IBMI_PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -f init-pg.sql
+          make -C c step21-pg-live step22-pg-live step23-pg-live
+
+      - name: Run sanitizer gates (ASan/UBSan/LSan + TSan, incl. fuzz-cleanroom & live PG 18)
+        run: |
+          make -C c fuzz-cleanroom-leak step6-tsan step19-leak step20-leak step21-tsan step23-tsan
+          IBMI_PG_CONNINFO="host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app password=ibmi_app sslmode=disable" \
+            make -C c step21-leak step22-leak step23-leak
+
+  build:
+    needs: [test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: runtime-prod
+            file: Dockerfile
+            target: runtime-prod
+            image: ghcr.io/kraudy/ilerun
+            tag: prod
+            sha_suffix: -prod
+          - name: runtime
+            file: Dockerfile
+            target: runtime
+            image: ghcr.io/kraudy/ilerun
+            tag: latest
+            sha_suffix: ""
+          - name: nginx
+            file: Dockerfile.nginx
+            target: ""
+            image: ghcr.io/kraudy/ilerun-nginx
+            tag: latest
+            sha_suffix: ""
+          - name: db
+            file: Dockerfile.db
+            target: ""
+            image: ghcr.io/kraudy/ilerun-db
+            tag: latest
+            sha_suffix: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ matrix.image }}
+          tags: |
+            type=raw,value=${{ matrix.tag }}
+            type=sha,prefix=,suffix=${{ matrix.sha_suffix }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ibmi-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=ibmi-${{ matrix.name }}
