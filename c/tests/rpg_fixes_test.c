@@ -1263,7 +1263,7 @@ static void test_d3_ibmilib_call_and_large_pep_args(void)
         line[0] = '\0';
         f = fopen(out_file, "rb");
         if (f != NULL) {
-            (void)fgets(line, sizeof(line), f);
+            if (fgets(line, sizeof(line), f) == NULL) line[0] = '\0';
             fclose(f);
         }
         /* 'PONG' in ASCII hex = 504f4e47 */
