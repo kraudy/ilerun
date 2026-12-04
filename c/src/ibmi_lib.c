@@ -92,8 +92,9 @@ static int file_is_regular(const char *path)
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static int read_whole_file(const char *path, uint8_t **data_out,
-                           size_t *size_out, char *err, size_t err_size)
+static int read_whole_file_limit(const char *path, size_t max_bytes,
+                                 uint8_t **data_out, size_t *size_out,
+                                 char *err, size_t err_size)
 {
     FILE *file;
     long end;
@@ -112,7 +113,7 @@ static int read_whole_file(const char *path, uint8_t **data_out,
         return -1;
     }
     length = (size_t)end;
-    if (length > IBMI_MAX_FILE) {
+    if (length > max_bytes) {
         fclose(file);
         seterr(err, err_size, "lib: %s exceeds maximum object size", path);
         return -1;
@@ -137,6 +138,21 @@ static int read_whole_file(const char *path, uint8_t **data_out,
     *data_out = buf;
     *size_out = length;
     return 0;
+}
+
+static int read_whole_file(const char *path, uint8_t **data_out,
+                           size_t *size_out, char *err, size_t err_size)
+{
+    size_t plen = path != NULL ? strlen(path) : 0u;
+    size_t limit = IBMI_MAX_FILE;
+    if (plen >= 5u && path[plen - 5u] == '.'
+            && tolower((unsigned char)path[plen - 4u]) == 's'
+            && tolower((unsigned char)path[plen - 3u]) == 'a'
+            && tolower((unsigned char)path[plen - 2u]) == 'v'
+            && tolower((unsigned char)path[plen - 1u]) == 'f') {
+        limit = (size_t)IBMI_MAX_SAVF_BYTES;
+    }
+    return read_whole_file_limit(path, limit, data_out, size_out, err, err_size);
 }
 
 typedef struct {
@@ -1000,31 +1016,38 @@ static int attach_savf_dependent_lfs(IbmiLibList *libl, IbmiStore *store,
                                      char *err, size_t err_size)
 {
     size_t i;
+    IbmiStoreLayout *deps = calloc(16u, sizeof(*deps));
+    if (deps == NULL) {
+        seterr(err, err_size, "lib: out of memory listing dependent LFs");
+        return -1;
+    }
     for (i = 0; i < libl->count; i++) {
         IbmiLibEntry *entry = &libl->entries[i];
-        IbmiStoreLayout deps[16];
         size_t dep_count = 0, k;
         if (entry->kind != IBMI_LIB_SAVF) {
             continue;
         }
         if (ensure_savf_cached(entry, err, err_size) != 0) {
+            free(deps);
             return -1;
         }
         if (ibmi_savf_list_dependent_lfs(entry->savf, pf_name, deps,
-                                         sizeof(deps) / sizeof(deps[0]),
-                                         &dep_count, err, err_size) != 0) {
+                                         16u, &dep_count, err, err_size) != 0) {
+            free(deps);
             return -1;
         }
-        for (k = 0; k < dep_count && k < sizeof(deps) / sizeof(deps[0]); k++) {
+        for (k = 0; k < dep_count && k < 16u; k++) {
             if (!deps[k].unique || deps[k].key_count == 0) {
                 continue;
             }
             if (ibmi_store_add_memory_dependent(store, &deps[k],
                                                 err, err_size) != 0) {
+                free(deps);
                 return -1;
             }
         }
     }
+    free(deps);
     return 0;
 }
 
@@ -1075,7 +1098,7 @@ static int load_db_from_savf_file(IbmiLibList *libl, const char *savf_path,
     uint8_t *raw = NULL;
     size_t raw_size = 0;
     IbmiSavf savf;
-    IbmiSavfDbFile db;
+    IbmiSavfDbFile *db = NULL;
     char savf_err[IBMI_ERR_MAX];
     int rc;
 
@@ -1090,14 +1113,22 @@ static int load_db_from_savf_file(IbmiLibList *libl, const char *savf_path,
         return -1;
     }
     free(raw);
-    rc = ibmi_savf_parse_db_file(&savf, upper_obj, &db, err, err_size);
+    db = (IbmiSavfDbFile *)calloc(1u, sizeof(*db));
+    if (db == NULL) {
+        ibmi_savf_free(&savf);
+        seterr(err, err_size, "lib: out of memory");
+        return -1;
+    }
+    rc = ibmi_savf_parse_db_file(&savf, upper_obj, db, err, err_size);
     ibmi_savf_free(&savf);
     if (rc != 0) {
+        free(db);
         return rc;
     }
-    rc = open_savf_db_store(libl, &db, mode, store_out, default_row_out,
+    rc = open_savf_db_store(libl, db, mode, store_out, default_row_out,
                             err, err_size);
-    ibmi_savf_db_file_free(&db);
+    ibmi_savf_db_file_free(db);
+    free(db);
     return rc;
 }
 
@@ -1135,16 +1166,22 @@ int ibmi_libl_load_db_file(IbmiLibList *libl, const char *lib_hint,
                 continue;
             }
             if (entry->kind == IBMI_LIB_SAVF) {
-                IbmiSavfDbFile db;
+                IbmiSavfDbFile *db;
                 if (ensure_savf_cached(entry, err, err_size) != 0) {
                     return -1;
                 }
-                rc = ibmi_savf_parse_db_file(entry->savf, upper_obj, &db,
+                db = (IbmiSavfDbFile *)calloc(1u, sizeof(*db));
+                if (db == NULL) {
+                    seterr(err, err_size, "lib: out of memory");
+                    return -1;
+                }
+                rc = ibmi_savf_parse_db_file(entry->savf, upper_obj, db,
                                              err, err_size);
                 if (rc == 0) {
-                    rc = open_savf_db_store(libl, &db, mode, store_out,
+                    rc = open_savf_db_store(libl, db, mode, store_out,
                                             default_row_out, err, err_size);
-                    ibmi_savf_db_file_free(&db);
+                    ibmi_savf_db_file_free(db);
+                    free(db);
                     if (rc != 0) return -1;
                     *is_native_out = 1;
                     if (lib_out != NULL && lib_out_size > 0) {
@@ -1155,6 +1192,7 @@ int ibmi_libl_load_db_file(IbmiLibList *libl, const char *lib_hint,
                     }
                     return 0;
                 }
+                free(db);
                 if (rc < 0) return -1;
             } else {
                 char found_path[512];
@@ -1868,8 +1906,8 @@ static int collect_savf_db_entries(const IbmiSavf *savf,
             /* Filter to single-format PF/LF database descriptors (skip SQL
              * views and multi-format device descriptors). */
             if ((fd[0x40] & 0xDDu) != 0xC0u || fd[0x1D] != 0x9Cu
-                    || fd[0x1F] != 0x40u || fd[0x1C] != 0xFFu
-                    || fd[0x47] != 1u) {
+                    || (fd[0x1F] != 0x40u && fd[0x1F] != 0x10u)
+                    || fd[0x1C] != 0xFFu || fd[0x47] != 1u) {
                 continue;
             }
             for (k = 0; k < count; k++) {
@@ -1910,55 +1948,65 @@ static int restore_one_pf(const IbmiSavf *savf, const SavfDbEntry *ent,
                           const char *dest_dir, uint64_t *rows_out,
                           char *err, size_t err_size)
 {
-    IbmiSavfDbFile db;
+    IbmiSavfDbFile *db;
     char store_path[1024];
     int rc;
 
     *rows_out = 0;
-    rc = ibmi_savf_parse_db_file(savf, ent->name, &db, err, err_size);
+    db = (IbmiSavfDbFile *)calloc(1u, sizeof(*db));
+    if (db == NULL) {
+        seterr(err, err_size, "lib: out of memory restoring PF %s", ent->name);
+        return -1;
+    }
+    rc = ibmi_savf_parse_db_file(savf, ent->name, db, err, err_size);
     if (rc != 0) {
+        free(db);
         return rc > 0 ? 0 : -1;
     }
-    sha256_hex(ent->fd_bytes, ent->fd_len, db.layout.dds_sha256);
+    sha256_hex(ent->fd_bytes, ent->fd_len, db->layout.dds_sha256);
     if (snprintf(store_path, sizeof(store_path), "%s/%s", dest_dir, ent->name)
             >= (int)sizeof(store_path)) {
-        ibmi_savf_db_file_free(&db);
+        ibmi_savf_db_file_free(db);
+        free(db);
         seterr(err, err_size, "lib: PF store path too long for %s", ent->name);
         return -1;
     }
-    if (ibmi_store_create_with_provenance(&db.layout, store_path,
+    if (ibmi_store_create_with_provenance(&db->layout, store_path,
                                           "native-verified-layout",
                                           err, err_size) != 0) {
-        ibmi_savf_db_file_free(&db);
+        ibmi_savf_db_file_free(db);
+        free(db);
         return -1;
     }
-    if (db.active_count > 0u) {
+    if (db->active_count > 0u) {
         IbmiStore *store = NULL;
         IbmiStoreStatus st;
-        const uint8_t *import_buf = db.records;
+        const uint8_t *import_buf = db->records;
         uint8_t *compacted = NULL;
 
-        if (db.active_count < db.record_count) {
+        if (db->active_count < db->record_count) {
             size_t r, dst_idx = 0;
-            size_t rlen = db.layout.record_length;
-            if (db.active_count > SIZE_MAX / rlen) {
-                ibmi_savf_db_file_free(&db);
+            size_t rlen = db->layout.record_length;
+            if (db->active_count > SIZE_MAX / rlen) {
+                ibmi_savf_db_file_free(db);
+                free(db);
                 seterr(err, err_size, "lib: PF %s row buffer overflow",
                        ent->name);
                 return -1;
             }
-            compacted = malloc(db.active_count * rlen);
+            compacted = malloc(db->active_count * rlen);
             if (compacted == NULL) {
-                ibmi_savf_db_file_free(&db);
+                ibmi_savf_db_file_free(db);
+                free(db);
                 seterr(err, err_size, "lib: out of memory compacting PF %s",
                        ent->name);
                 return -1;
             }
-            for (r = 0; r < db.record_count; r++) {
-                if (db.deleted != NULL && db.deleted[r]) {
+            for (r = 0; r < db->record_count; r++) {
+                if (db->deleted != NULL && db->deleted[r]) {
                     continue;
                 }
-                memcpy(compacted + dst_idx * rlen, db.records + r * rlen, rlen);
+                memcpy(compacted + dst_idx * rlen, db->records + r * rlen, rlen);
                 dst_idx++;
             }
             import_buf = compacted;
@@ -1968,28 +2016,32 @@ static int restore_one_pf(const IbmiSavf *savf, const SavfDbEntry *ent,
                              err, err_size);
         if (st != IBMI_STORE_OK) {
             free(compacted);
-            ibmi_savf_db_file_free(&db);
+            ibmi_savf_db_file_free(db);
+            free(db);
             return -1;
         }
-        st = ibmi_store_import_records(store, import_buf, db.active_count);
+        st = ibmi_store_import_records(store, import_buf, db->active_count);
         free(compacted);
         if (st != IBMI_STORE_OK) {
             ibmi_store_close(store);
-            ibmi_savf_db_file_free(&db);
+            ibmi_savf_db_file_free(db);
+            free(db);
             seterr(err, err_size, "lib: import failed for PF %s (%s)",
                    ent->name, ibmi_store_status_name(st));
             return -1;
         }
         st = ibmi_store_close(store);
         if (st != IBMI_STORE_OK) {
-            ibmi_savf_db_file_free(&db);
+            ibmi_savf_db_file_free(db);
+            free(db);
             seterr(err, err_size, "lib: close failed for PF %s (%s)",
                    ent->name, ibmi_store_status_name(st));
             return -1;
         }
     }
-    *rows_out = db.active_count;
-    ibmi_savf_db_file_free(&db);
+    *rows_out = db->active_count;
+    ibmi_savf_db_file_free(db);
+    free(db);
     return 0;
 }
 
@@ -1997,46 +2049,58 @@ static int restore_one_lf(const IbmiSavf *savf, const SavfDbEntry *ent,
                           const char *dest_dir, int *restored_out,
                           char *err, size_t err_size)
 {
-    IbmiSavfDbFile db;
+    IbmiSavfDbFile *db;
     char pf_manifest[1056];
     char store_path[1024];
     int rc;
 
     *restored_out = 0;
-    rc = ibmi_savf_parse_db_file(savf, ent->name, &db, err, err_size);
+    db = (IbmiSavfDbFile *)calloc(1u, sizeof(*db));
+    if (db == NULL) {
+        seterr(err, err_size, "lib: out of memory restoring LF %s", ent->name);
+        return -1;
+    }
+    rc = ibmi_savf_parse_db_file(savf, ent->name, db, err, err_size);
     if (rc != 0) {
+        free(db);
         return rc > 0 ? 0 : -1;
     }
-    if (db.layout.physical_file[0] == '\0') {
-        ibmi_savf_db_file_free(&db);
+    if (db->layout.physical_file[0] == '\0') {
+        ibmi_savf_db_file_free(db);
+        free(db);
         return 0;
     }
     if (snprintf(pf_manifest, sizeof(pf_manifest), "%s/%s/manifest.json",
-                 dest_dir, db.layout.physical_file) >= (int)sizeof(pf_manifest)) {
-        ibmi_savf_db_file_free(&db);
+                 dest_dir, db->layout.physical_file) >= (int)sizeof(pf_manifest)) {
+        ibmi_savf_db_file_free(db);
+        free(db);
         seterr(err, err_size, "lib: PF manifest path too long for LF %s",
                ent->name);
         return -1;
     }
     if (!file_is_regular(pf_manifest)) {
-        ibmi_savf_db_file_free(&db);
+        ibmi_savf_db_file_free(db);
+        free(db);
         return 0;
     }
-    sha256_hex(ent->fd_bytes, ent->fd_len, db.layout.dds_sha256);
+    sha256_hex(ent->fd_bytes, ent->fd_len, db->layout.dds_sha256);
     if (snprintf(store_path, sizeof(store_path), "%s/%s", dest_dir, ent->name)
             >= (int)sizeof(store_path)) {
-        ibmi_savf_db_file_free(&db);
+        ibmi_savf_db_file_free(db);
+        free(db);
         seterr(err, err_size, "lib: LF store path too long for %s", ent->name);
         return -1;
     }
-    if (ibmi_store_create_with_provenance(&db.layout, store_path,
+    if (ibmi_store_create_with_provenance(&db->layout, store_path,
                                           "native-verified-layout",
                                           err, err_size) != 0) {
-        ibmi_savf_db_file_free(&db);
+        ibmi_savf_db_file_free(db);
+        free(db);
         return -1;
     }
     *restored_out = 1;
-    ibmi_savf_db_file_free(&db);
+    ibmi_savf_db_file_free(db);
+    free(db);
     return 0;
 }
 
@@ -2161,14 +2225,20 @@ int ibmi_lib_restore_savf(const char *savf_path, const char *dest_dir,
     /* Pass 1: Physical Files (PF) with decoded dataspace rows. */
     for (i = 0; i < db_count; i++) {
         uint64_t rows = 0;
+        char werr[256];
         if (db_entries[i].logical) {
             continue;
         }
+        werr[0] = '\0';
         if (restore_one_pf(&savf, &db_entries[i], dest_dir, &rows,
-                           err, err_size) != 0) {
-            free(db_entries);
-            ibmi_savf_free(&savf);
-            return -1;
+                           werr, sizeof(werr)) != 0) {
+            rep.skipped++;
+            if (rep.warning_count < IBMI_RESTORE_MAX_WARNINGS) {
+                snprintf(rep.warnings[rep.warning_count++],
+                         sizeof(rep.warnings[0]), "skipped PF %.31s: %.200s",
+                         db_entries[i].name, werr[0] ? werr : "unsupported format");
+            }
+            continue;
         }
         rep.pfs++;
         rep.total_rows += rows;
@@ -2177,14 +2247,20 @@ int ibmi_lib_restore_savf(const char *savf_path, const char *dest_dir,
     /* Pass 2: Logical Files (LF) referencing sibling PFs in dest_dir. */
     for (i = 0; i < db_count; i++) {
         int restored = 0;
+        char werr[256];
         if (!db_entries[i].logical) {
             continue;
         }
+        werr[0] = '\0';
         if (restore_one_lf(&savf, &db_entries[i], dest_dir, &restored,
-                           err, err_size) != 0) {
-            free(db_entries);
-            ibmi_savf_free(&savf);
-            return -1;
+                           werr, sizeof(werr)) != 0) {
+            rep.skipped++;
+            if (rep.warning_count < IBMI_RESTORE_MAX_WARNINGS) {
+                snprintf(rep.warnings[rep.warning_count++],
+                         sizeof(rep.warnings[0]), "skipped LF %.31s: %.200s",
+                         db_entries[i].name, werr[0] ? werr : "unsupported format");
+            }
+            continue;
         }
         if (restored) {
             rep.lfs++;
@@ -2307,37 +2383,47 @@ static int list_objects_in_savf(const char *savf_path, ObjList *list,
         ibmi_savf_free(&savf);
         return -1;
     }
-    for (i = 0; i < db_count; i++) {
-        IbmiSavfDbFile db;
-        char dberr[256];
-        int rc;
-        uint64_t sz, rows;
-
-        dberr[0] = '\0';
-        rc = ibmi_savf_parse_db_file(&savf, db_entries[i].name, &db,
-                                     dberr, sizeof(dberr));
-        if (rc != 0) {
-            continue;
-        }
-        if (db.layout.logical && db.layout.physical_file[0] != '\0') {
-            (void)ibmi_savf_parse_dataspace_rows(&savf, db.layout.physical_file,
-                                                 &db.layout, &db,
-                                                 dberr, sizeof(dberr));
-        }
-        rows = db.active_count;
-        sz = rows * (uint64_t)db.layout.record_length;
-        if (sz == 0) {
-            sz = (uint64_t)db_entries[i].fd_len;
-        }
-        rc = obj_list_push(list, db_entries[i].name,
-                           db.layout.logical ? IBMI_OBJ_FILE_LF : IBMI_OBJ_FILE_PF,
-                           sz, rows, err, err_size);
-        ibmi_savf_db_file_free(&db);
-        if (rc != 0) {
+    {
+        IbmiSavfDbFile *db = (IbmiSavfDbFile *)calloc(1u, sizeof(*db));
+        if (db == NULL) {
             free(db_entries);
             ibmi_savf_free(&savf);
+            seterr(err, err_size, "lib: out of memory");
             return -1;
         }
+        for (i = 0; i < db_count; i++) {
+            char dberr[256];
+            int rc;
+            uint64_t sz, rows;
+
+            dberr[0] = '\0';
+            rc = ibmi_savf_parse_db_file(&savf, db_entries[i].name, db,
+                                         dberr, sizeof(dberr));
+            if (rc != 0) {
+                continue;
+            }
+            if (db->layout.logical && db->layout.physical_file[0] != '\0') {
+                (void)ibmi_savf_parse_dataspace_rows(&savf, db->layout.physical_file,
+                                                     &db->layout, db,
+                                                     dberr, sizeof(dberr));
+            }
+            rows = db->active_count;
+            sz = rows * (uint64_t)db->layout.record_length;
+            if (sz == 0) {
+                sz = (uint64_t)db_entries[i].fd_len;
+            }
+            rc = obj_list_push(list, db_entries[i].name,
+                               db->layout.logical ? IBMI_OBJ_FILE_LF : IBMI_OBJ_FILE_PF,
+                               sz, rows, err, err_size);
+            ibmi_savf_db_file_free(db);
+            if (rc != 0) {
+                free(db);
+                free(db_entries);
+                ibmi_savf_free(&savf);
+                return -1;
+            }
+        }
+        free(db);
     }
 
     free(db_entries);

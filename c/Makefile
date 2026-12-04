@@ -16,6 +16,12 @@ IMAGE_RUN_OBJS = $(BUILD)/adapter.o $(BUILD)/run_obj.o
 STUBS_OBJ = $(BUILD)/stubs.o $(BUILD)/ppc_sql.o \
 	$(BUILD)/ibmi_dec.o $(BUILD)/ibmi_dt.o $(BUILD)/ibmi_msgq.o \
 	$(BUILD)/ibmi_sql.o $(BUILD)/ibmi_store_ops.o
+# Static library archive contract:
+#   libibmi.a is a self-contained superset of libibmstore.a and libibmidsp.a
+#   (it includes ibmi_dds.o, ibmi_store.o, ibmi_dsp.o, json.o, and sha256.o).
+#   Host C programs should link EITHER libibmi.a alone OR the standalone
+#   libibmstore.a / libibmidsp.a archives — do not combine libibmi.a with
+#   libibmstore.a or libibmidsp.a under -Wl,--whole-archive.
 LIBIBMI_OBJ = $(BUILD)/ibmi_dec.o $(BUILD)/ibmi_dt.o $(BUILD)/ibmi_msgq.o \
 	$(BUILD)/ibmi_name.o $(BUILD)/ibmi_dds.o $(BUILD)/ibmi_store.o \
 	$(BUILD)/ibmi_store_ops.o $(BUILD)/ibmi_dsp.o $(BUILD)/ibmi_term.o \
@@ -53,6 +59,7 @@ STEP20_TEST = $(BUILD)/step20_test
 STEP21_TEST = $(BUILD)/step21_test
 STEP22_TEST = $(BUILD)/step22_test
 STEP23_TEST = $(BUILD)/step23_test
+RPG_FIXES_TEST = $(BUILD)/rpg_fixes_test
 FUZZ_CLEANROOM = $(BUILD)/fuzz_cleanroom
 BENCH_RUNTIME = $(BUILD)/bench_runtime
 TSAN_BUILD = $(BUILD)/tsan
@@ -413,7 +420,7 @@ MALFORMED = tests/malformed/truncated.bin \
 	record-store-bench ibmistore libibmstore libibmi ibmilib ibmitermd ibmic \
 	libibmi-test libibmi-leak step2-test step2-leak step3a-test step3a-leak \
 	step3b-test step3b-leak step3c-test step3c-leak step4-test step4-leak \
-	step5-test step5-leak step6-test step6-leak step6-tsan step8-test step8-leak step9-test step9-leak step10-test step10-leak step11-test step11-leak step12-test step12-leak step13-test step13-leak step14-test step14-leak step15-test step15-leak step16-test step16-leak step17-test step17-leak step18-test step18-leak step19-test step19-leak step20-test step20-leak step21-test step21-leak step21-tsan step21-pg-live step22-test step22-leak step22-pg-live step23-test step23-leak step23-tsan step23-pg-live fuzz-cleanroom fuzz-cleanroom-leak bench-runtime enterprise-corpus-test \
+	step5-test step5-leak step6-test step6-leak step6-tsan step8-test step8-leak step9-test step9-leak step10-test step10-leak step11-test step11-leak step12-test step12-leak step13-test step13-leak step14-test step14-leak step15-test step15-leak step16-test step16-leak step17-test step17-leak step18-test step18-leak step19-test step19-leak step20-test step20-leak step21-test step21-leak step21-tsan step21-pg-live step22-test step22-leak step22-pg-live step23-test step23-leak step23-tsan step23-pg-live rpg-fixes-test rpg-fixes-leak fuzz-cleanroom fuzz-cleanroom-leak bench-runtime enterprise-corpus-test \
 	dspf-test dspf-native ibmidsp \
 	srvpgm-call \
 	scv-boundary scv-boundary-negative scv-boundary-bench fault-trace stub-kinds \
@@ -432,7 +439,7 @@ CHECK_FAST_UNIT_TARGETS = json-test sha-test bitset-test machine-mem \
 	no-python fixture-record-alloc returns-reparse trace-alloc-test run-child-test \
 	record-store service-dispatch-test service-dispatch-negative \
 	abi-runtime-test libibmi-test step2-test step3a-test step3b-test \
-	step3c-test step4-test step5-test step6-test step8-test step9-test step10-test step11-test step12-test step13-test step14-test step15-test step16-test step17-test step18-test step19-test step20-test step21-test step22-test step23-test fuzz-cleanroom \
+	step3c-test step4-test step5-test step6-test step8-test step9-test step10-test step11-test step12-test step13-test step14-test step15-test step16-test step17-test step18-test step19-test step20-test step21-test step22-test step23-test rpg-fixes-test fuzz-cleanroom \
 	tracecmp-negative native-layout-check cl-commands-unit instruction-focus \
 	ord900-store-test sysconst-t159 dspf-test ile-init-negative known-eq-test
 CHECK_FAST_GOLDEN_TARGETS = dis-golden diff stub-diff recording-call-diff \
@@ -1523,6 +1530,28 @@ step23-pg-live: $(STEP23_TEST) $(IBMIC) $(RUN)
 	fi
 	env -u IBMI_PG_CONNINFO -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS \
 		$(STEP23_TEST) --ibmic $(IBMIC) --ppcrun $(RUN) --include-dir include --cc "$(CC)" --pg-conninfo "$(IBMI_PG_CONNINFO)"
+
+$(RPG_FIXES_TEST): tests/rpg_fixes_test.c $(LIBIBMI) \
+		$(BUILD)/image.o $(BUILD)/audit.o $(BUILD)/decode.o $(BUILD)/obj.o \
+		include/ibmi_store.h include/ibmi_store_ops.h include/ibmi_ile_rt.h \
+		include/ibmi_job.h include/ibmi_build.h include/ibmi_lib.h \
+		include/ibmi_image.h include/ibmi_savf.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< \
+		$(BUILD)/image.o $(BUILD)/audit.o $(BUILD)/decode.o $(BUILD)/obj.o \
+		-Wl,--export-dynamic -Wl,--whole-archive $(LIBIBMI) \
+		-Wl,--no-whole-archive $(LDFLAGS) -ldl -pthread
+
+rpg-fixes-test: $(RPG_FIXES_TEST) $(IBMIC) $(IBMILIB) $(RUN)
+	$(RPG_FIXES_TEST) --ibmic $(IBMIC) --ibmilib $(IBMILIB) --ppcrun $(RUN) --include-dir include --cc "$(CC)"
+
+rpg-fixes-leak:
+	@mkdir -p $(LEAK)
+	$(MAKE) BUILD=$(LEAK) MKIMAGE=$(LEAK)/mkimage \
+		CFLAGS="-O2 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
+		LDFLAGS="-fsanitize=address,undefined" \
+		$(LEAK)/rpg_fixes_test $(LEAK)/ibmic $(LEAK)/ibmilib $(LEAK)/ppcrun
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+		$(LEAK)/rpg_fixes_test --ibmic $(LEAK)/ibmic --ibmilib $(LEAK)/ibmilib --ppcrun $(LEAK)/ppcrun --include-dir include --cc "$(CC)"
 
 $(FUZZ_CLEANROOM): tests/fuzz_cleanroom.c $(BUILD)/obj.o $(LIBIBMI) \
 		include/ibmi_obj.h include/ibmi_savf.h include/ibmi_savf_dspf.h \

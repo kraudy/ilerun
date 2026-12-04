@@ -308,7 +308,8 @@ typedef enum {
     IBMI_IR_STMT_SND_MSG,
     IBMI_IR_STMT_GOTO,
     IBMI_IR_STMT_LABEL,
-    IBMI_IR_STMT_TEST
+    IBMI_IR_STMT_TEST,
+    IBMI_IR_STMT_MOVEA
 } IbmiIrStmtKind;
 
 typedef enum {
@@ -420,10 +421,11 @@ struct IbmiIrStmt {
         } monitor;
         struct {
             char callee[IBMI_IR_MAX_NAME];
+            IbmiIrExpr *pgm_expr;   /* non-NULL for dynamic CALL VARPGM */
             IbmiIrExpr **args;
             size_t n_args;
             uint8_t err_ext;
-            uint8_t is_dynamic_pgm; /* explicit fixed-format CALL 'PGM' */
+            uint8_t is_dynamic_pgm; /* explicit fixed-format CALL 'PGM' or CALL VAR */
         } call;
         struct {
             IbmiIrExpr *expr;
@@ -478,6 +480,11 @@ struct IbmiIrStmt {
             IbmiIrExpr *expr;
             uint8_t err_ext;               /* 1 for TEST(DE)/(TE)/(ZE)/(E) */
         } test_op;
+        struct {
+            IbmiIrExpr *src;
+            IbmiIrExpr *dst;
+            uint8_t pad_p;                 /* 1 for MOVEA(P) */
+        } movea;
     } u;
 };
 
@@ -575,6 +582,7 @@ typedef struct {
     char overlay_target[IBMI_IR_MAX_NAME];
     uint32_t overlay_pos;   /* 0 = start of target, >0 = 1-based offset, UINT32_MAX = *NEXT */
     uint8_t is_ctdata;
+    uint8_t is_untyped_default;
     uint16_t perrcd;
     IbmiIrExpr *init_expr;
     unsigned line;
@@ -606,6 +614,7 @@ typedef struct {
     uint32_t dim;
     uint8_t is_auto_dim;
     uint8_t is_ctdata;
+    uint8_t is_untyped_default;
     uint16_t perrcd;
     uint8_t is_const;
     uint8_t is_param;
@@ -633,6 +642,7 @@ typedef struct {
     uint32_t dim;
     uint8_t is_auto_dim;
     uint8_t is_ctdata;
+    uint8_t is_untyped_default;
     uint16_t perrcd;
     uint8_t is_const;
     uint8_t is_value;

@@ -77,7 +77,7 @@
 #define TERMD_DEFAULT_PG_POOL_MAX 16u
 #define TERMD_LIMIT_PG_POOL_MAX   128u
 #define TERMD_DEFAULT_DRAIN_MS    5000u
-#define TERMD_WORKER_STACK_BYTES  (1024u * 1024u)
+#define TERMD_WORKER_STACK_BYTES  (4u * 1024u * 1024u)
 
 /* Async-signal-safe daemon shutdown flag + self-pipe fd (daemon binary only;
  * libibmi.a carries zero mutable globals). */

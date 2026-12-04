@@ -3,6 +3,10 @@
  * This is a standalone storage API. It deliberately has no emulator, guest
  * address, or RPG runtime types. Layouts parsed from DDS are marked
  * dds-derived-provisional until IBM i metadata is captured (U21).
+ *
+ * Linking note: libibmi.a is a self-contained superset of libibmstore.a.
+ * Link either libibmi.a alone or libibmstore.a standalone — do not combine
+ * both under -Wl,--whole-archive.
  */
 #ifndef IBMI_STORE_H
 #define IBMI_STORE_H
@@ -10,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IBMI_STORE_MAX_FIELDS 128
+#define IBMI_STORE_MAX_FIELDS 1024
 #define IBMI_STORE_MAX_KEYS 32
 #define IBMI_STORE_MAX_SO_RULES 16
 #define IBMI_STORE_MAX_SO_VALS 8

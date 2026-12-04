@@ -606,16 +606,88 @@ static uint64_t member_runtime_static_base(const IbmiObj *obj,
     return fallback_static;
 }
 
-static uint64_t member_slot_size(const IbmiObj *obj)
+static uint64_t member_data_pool_size(const IbmiObj *obj)
+{
+    uint64_t need = 16384u;
+    size_t j;
+    if (obj == NULL) return need;
+    for (j = 0; j < obj->npbv_imports; j++) {
+        const IbmiPbvImport *imp = &obj->pbv_imports[j];
+        if (imp->toc_offset >= 0 && imp->kind != NULL
+                && strcmp(imp->kind, "procedure") != 0
+                && imp->reloc_type != 0x0100 && imp->ordinal > 0) {
+            uint64_t end = (uint64_t)imp->ordinal * 16u + (uint64_t)imp->addend + 16u;
+            if (end > need) need = end;
+        }
+    }
+    return (need + 4095u) & ~(uint64_t)4095u;
+}
+
+static uint64_t member_pep_length(const size_t *pep_arg_lens, size_t n_pep_args)
+{
+    uint64_t need = 1024u;
+    uint64_t extra = 0x280u;
+    size_t i;
+    for (i = 0; i < n_pep_args; i++) {
+        if (pep_arg_lens != NULL && pep_arg_lens[i] > 16u) {
+            extra += ((uint64_t)pep_arg_lens[i] + 15u) & ~(uint64_t)15u;
+        }
+    }
+    if (extra > need) {
+        need = (extra + 4095u) & ~(uint64_t)4095u;
+    }
+    return need;
+}
+
+static uint64_t member_tail_base(const IbmiObj *obj, uint64_t object_base)
+{
+    uint64_t rt_after = object_base + member_obj_span(obj) + member_mc_pad(obj);
+    uint64_t extra_static = member_extra_static_size(obj);
+    if (extra_static > 0u) {
+        return rt_after + 0x240000ull + ((extra_static + 0xFFFFull) & ~0xFFFFull);
+    }
+    return rt_after + 0x240000ull;
+}
+
+static uint64_t member_submodule_const_addr(const IbmiObj *obj,
+                                            uint64_t object_base,
+                                            size_t s)
+{
+    uint64_t rt_after = object_base + member_obj_span(obj) + member_mc_pad(obj);
+    if (s < 6u) {
+        return rt_after + 0x140000ull + (uint64_t)s * 0x20000ull;
+    }
+    return member_tail_base(obj, object_base) + (uint64_t)(s - 6u) * 0x20000ull;
+}
+
+static uint64_t member_slot_size_for(const IbmiObj *obj,
+                                     const size_t *pep_arg_lens,
+                                     size_t n_pep_args)
 {
     uint64_t extra = member_extra_static_size(obj);
-    uint64_t tail = extra > 0u ? (0x240000ull + extra + 0xC0000ull) : 0x300000ull;
+    uint64_t dp_len = member_data_pool_size(obj);
+    uint64_t pep_len = member_pep_length(pep_arg_lens, n_pep_args);
+    uint64_t sub_extra = obj->n_submodules > 6u
+        ? ((uint64_t)(obj->n_submodules - 6u) * 0x20000ull) : 0ull;
+    uint64_t dp_extra = dp_len > 0x8000ull ? ((dp_len + 0xFFFFull) & ~0xFFFFull) : 0ull;
+    uint64_t pep_extra = pep_len > 0x20000ull ? ((pep_len + 0xFFFFull) & ~0xFFFFull) : 0ull;
+    uint64_t extra_aligned = extra > 0u ? ((extra + 0xFFFFull) & ~0xFFFFull) : 0ull;
+    uint64_t tail = 0x300000ull;
+    uint64_t dyn_tail = 0x240000ull + extra_aligned + sub_extra + dp_extra + pep_extra + 0x40000ull;
+    if (dyn_tail > tail) tail = dyn_tail;
     return member_obj_span(obj) + member_mc_pad(obj) + tail;
+}
+
+static uint64_t member_slot_size(const IbmiObj *obj)
+{
+    return member_slot_size_for(obj, NULL, 0u);
 }
 
 static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
                              size_t raw_size, uint64_t object_base,
                              uint64_t total_mem_size, int is_program,
+                             int allow_srvpgm_member0,
+                             const size_t *pep_arg_lens, size_t n_pep_args,
                              IbmiSetup **setup_out,
                              uint64_t *static_base_out,
                              char *err, size_t err_len)
@@ -634,9 +706,11 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         "]}";
     static const char srv_sysconst[] =
         "\"system_constants\":{\"source\":\"none\",\"constants\":[]}";
-    const char *want_kind = is_program ? "program" : "service program";
-    char name[64], digest[65], sub_regions[4096], *buf;
-    size_t buf_size = 16384;
+    int eff_is_program = is_program;
+    const char *want_kind;
+    char name[64], digest[65], *sub_regions = NULL, *buf = NULL;
+    size_t sub_cap = 32768u;
+    size_t buf_size = 65536u;
     size_t sub_pos = 0, s;
     uint64_t stat = 0;
     uint32_t stat_size = 0;
@@ -646,7 +720,16 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
     uint64_t rt_after = rt_base + member_mc_pad(obj);
     uint64_t mc_len = obj->module_constants_size < 256
         ? 256 : obj->module_constants_size;
+    uint64_t dp_len = member_data_pool_size(obj);
+    uint64_t pep_len = member_pep_length(pep_arg_lens, n_pep_args);
+    uint64_t tail_cursor = member_tail_base(obj, object_base);
+    uint64_t dp_addr, pep_addr;
 
+    if (is_program && allow_srvpgm_member0 && obj->kind != NULL
+            && strcmp(obj->kind, "service program") == 0) {
+        eff_is_program = 0;
+    }
+    want_kind = eff_is_program ? "program" : "service program";
     if (obj->kind == NULL || strcmp(obj->kind, want_kind) != 0) {
         return fail(err, err_len,
                     is_program ? "--obj member is not a program"
@@ -658,23 +741,31 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         return fail(err, err_len, "%s activation metadata is incomplete",
                     want_kind);
     }
-    if (obj->n_submodules > 6) {
-        return fail(err, err_len, "too many submodules (%zu > 6)",
+    if (obj->n_submodules > 64u) {
+        return fail(err, err_len, "too many submodules (%zu > 64)",
                     obj->n_submodules);
+    }
+    sub_regions = malloc(sub_cap);
+    if (sub_regions == NULL) {
+        return fail(err, err_len, "out of memory formatting submodule regions");
     }
     sub_regions[0] = '\0';
     for (s = 0; s < obj->n_submodules; s++) {
-        uint64_t sub_const = rt_after + 0x140000u + (uint64_t)s * 0x20000u;
+        uint64_t sub_const = member_submodule_const_addr(obj, object_base, s);
         uint64_t sub_const_len = obj->submodules[s].module_constants_size < 256
             ? 256 : obj->submodules[s].module_constants_size;
         uint64_t sub_static = sub_const + 0x10000u;
         uint64_t sub_static_len = 0x10000u;
         int n;
+        if (s >= 6u) {
+            tail_cursor = sub_static + sub_static_len;
+        }
         if (sub_const_len > 0x10000u) {
+            free(sub_regions);
             return fail(err, err_len, "submodule %zu constants exceed 64 KiB",
                         s);
         }
-        n = snprintf(sub_regions + sub_pos, sizeof(sub_regions) - sub_pos,
+        n = snprintf(sub_regions + sub_pos, sub_cap - sub_pos,
                      ",{\"address\":\"0x%08" PRIx64 "\","
                      "\"label\":\"submodule-const-%zu\","
                      "\"length\":%" PRIu64 "}"
@@ -683,7 +774,8 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
                      "\"length\":%" PRIu64 "}",
                      sub_const, s, sub_const_len,
                      sub_static, s, sub_static_len);
-        if (n < 0 || (size_t)n >= sizeof(sub_regions) - sub_pos) {
+        if (n < 0 || (size_t)n >= sub_cap - sub_pos) {
+            free(sub_regions);
             return fail(err, err_len, "submodule regions JSON buffer too small");
         }
         sub_pos += (size_t)n;
@@ -693,19 +785,33 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         if (extra_static > 0u) {
             uint64_t frame_addr = rt_after + 0x240000u;
             int n = snprintf(sub_regions + sub_pos,
-                             sizeof(sub_regions) - sub_pos,
+                             sub_cap - sub_pos,
                              ",{\"address\":\"0x%08" PRIx64 "\","
                              "\"label\":\"static-frame\","
                              "\"length\":%" PRIu64 "}",
                              frame_addr, extra_static);
-            if (n < 0 || (size_t)n >= sizeof(sub_regions) - sub_pos) {
+            if (n < 0 || (size_t)n >= sub_cap - sub_pos) {
+                free(sub_regions);
                 return fail(err, err_len, "static-frame region JSON buffer too small");
             }
             sub_pos += (size_t)n;
         }
     }
+    if (dp_len <= 0x8000ull) {
+        dp_addr = rt_after + 0x48000u;
+    } else {
+        dp_addr = tail_cursor;
+        tail_cursor += (dp_len + 0xFFFFull) & ~0xFFFFull;
+    }
+    if (pep_len <= 0x20000ull) {
+        pep_addr = rt_after + 0x200000u;
+    } else {
+        pep_addr = tail_cursor;
+        tail_cursor += (pep_len + 0xFFFFull) & ~0xFFFFull;
+    }
     buf = malloc(buf_size);
     if (buf == NULL) {
+        free(sub_regions);
         return fail(err, err_len, "out of memory formatting member setup");
     }
     sha256_hex(raw, raw_size, digest);
@@ -720,9 +826,9 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"activation-descriptor\",\"length\":%" PRIu64 "},"
         "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"init-descriptor-table\",\"length\":4096},"
         "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"import-descriptors\",\"length\":4096},"
-        "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"data-pool\",\"length\":16384},"
+        "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"data-pool\",\"length\":%" PRIu64 "},"
         "{\"address\":\"0x%08" PRIx64 "\",\"label\":\"import-stubs\",\"length\":4096}%s],"
-        "\"pep_argument\":{\"address\":\"0x%08" PRIx64 "\",\"length\":1024,"
+        "\"pep_argument\":{\"address\":\"0x%08" PRIx64 "\",\"length\":%" PRIu64 ","
         "\"register\":3,\"parameter_count\":0,\"parameters\":[]},"
         "\"init_space\":{\"address\":\"0x%08" PRIx64 "\",\"length\":4096}},"
         "\"runtime_layout\":{\"mem_size\":\"0x%08" PRIx64 "\","
@@ -749,17 +855,17 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         rt_base + 0x10000u, mc_len,
         rt_after + 0x20000u,
         rt_after + 0x40000u,
-        rt_after + 0x48000u,
+        dp_addr, dp_len,
         rt_after + 0x50000u,
         sub_regions,
-        rt_after + 0x200000u,
+        pep_addr, pep_len,
         rt_after + 0x220000u,
         total_mem_size,
         rt_base + 0x00000u,
         rt_base + 0x10000u,
         rt_after + 0x20000u,
         rt_after + 0x40000u,
-        rt_after + 0x48000u,
+        dp_addr,
         rt_after + 0x50000u,
         rt_after + 0x80000u,
         rt_after + 0x100000u,
@@ -768,7 +874,8 @@ static int make_member_setup(const IbmiObj *obj, const uint8_t *raw,
         rt_after + 0x108000u,
         rt_base + 0x00000u,
         stat, stat_size, initialized ? "true" : "false",
-        is_program ? prog_sysconst : srv_sysconst);
+        eff_is_program ? prog_sysconst : srv_sysconst);
+    free(sub_regions);
     if (used < 0 || (size_t)used >= buf_size) {
         free(buf);
         return fail(err, err_len, "member setup JSON buffer too small");
@@ -1115,6 +1222,12 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
                                         IBMI_RESOLVE_PGM,
                                         &obj_data[0], &obj_size[0],
                                         NULL, 0, NULL, 0, err, err_len);
+        if (lrc > 0 && entry != NULL && strcmp(entry, "PEP") != 0) {
+            lrc = ibmi_libl_load_object(libl, pgm_lib, pgm_name,
+                                        IBMI_RESOLVE_SRVPGM,
+                                        &obj_data[0], &obj_size[0],
+                                        NULL, 0, NULL, 0, err, err_len);
+        }
         if (lrc > 0) {
             fail(err, err_len, "program %s%s%s not found in *LIBL",
                  pgm_lib != NULL && pgm_lib[0] ? pgm_lib : "",
@@ -1202,7 +1315,9 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
         uint64_t cursor = 0;
         for (i = 0; i < n_members; i++) {
             members[i].object_base = cursor;
-            cursor += member_slot_size(&objs[i]);
+            cursor += (i == 0u)
+                ? member_slot_size_for(&objs[i], pep_arg_lens, n_pep_args)
+                : member_slot_size(&objs[i]);
         }
         total_mem = cursor;
     }
@@ -1225,8 +1340,11 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
         }
         member_static[0] = objs[0].static_base;
     } else {
+        int allow_srv0 = (entry != NULL && strcmp(entry, "PEP") != 0);
         if (make_member_setup(&objs[0], obj_data[0], obj_size[0], 0u,
-                              total_mem, 1, &setups[0], &member_static[0],
+                              total_mem, 1, allow_srv0,
+                              pep_arg_lens, n_pep_args,
+                              &setups[0], &member_static[0],
                               err, err_len) != 0) {
             goto done;
         }
@@ -1237,7 +1355,7 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
         goto done;
     }
     if (setup_path != NULL
-            && ibmi_setup_memory_size(setups[0]) > member_slot_size(&objs[0])) {
+            && ibmi_setup_memory_size(setups[0]) > member_slot_size_for(&objs[0], pep_arg_lens, n_pep_args)) {
         fail(err, err_len, "caller setup memory size exceeds member slot");
         goto done;
     }
@@ -1245,13 +1363,16 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
         goto done;
     }
     members[0] = (IbmiImageMember){
-        &objs[0], setups[0], "program", 0u
+        &objs[0], setups[0],
+        (objs[0].kind != NULL && strcmp(objs[0].kind, "service program") == 0)
+            ? "service-program" : "program",
+        0u
     };
 
     for (i = 1u; i < n_members; i++) {
         uint64_t base = members[i].object_base;
         if (make_member_setup(&objs[i], obj_data[i], obj_size[i],
-                              base, total_mem, 0, &setups[i],
+                              base, total_mem, 0, 0, NULL, 0u, &setups[i],
                               &member_static[i], err, err_len) != 0) {
             goto done;
         }
@@ -1373,11 +1494,22 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
         plan.schema_minor = 1;
     }
     if (stats != NULL) {
+        size_t pi;
         stats->mem_size = view->mem_size;
         stats->unknown_bytes = owner.machine.unknown_mem_count;
         stats->n_tags = view->n_tags;
         stats->n_constants = view->n_constants;
         stats->schema_minor = plan.schema_minor;
+        stats->n_pep_args = 0;
+        for (pi = 0; pi < n_pep_args && pi < 16u; pi++) {
+            uint64_t pa = 0;
+            size_t pl = 0;
+            if (ibmi_setup_pep_arg_layout(setups[0], pi, &pa, &pl) == 0) {
+                stats->pep_arg_addrs[stats->n_pep_args] = pa;
+                stats->pep_arg_lens[stats->n_pep_args] = pl;
+                stats->n_pep_args++;
+            }
+        }
     }
     for (i = 0; i < n_bindings; i++) {
         size_t r;
@@ -1437,9 +1569,8 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
             }
             for (s = 0; s < objs[i].n_submodules; s++) {
                 const IbmiSubModule *sub = &objs[i].submodules[s];
-                uint64_t sub_static = members[i].object_base
-                    + member_obj_span(&objs[i]) + member_mc_pad(&objs[i])
-                    + 0x150000u + (uint64_t)s * 0x20000u;
+                uint64_t sub_static = member_submodule_const_addr(
+                    &objs[i], members[i].object_base, s) + 0x10000u;
                 if (ppc_ile_init_apply_submodule(
                         &owner.machine, &objs[i], s, members[i].object_base,
                         sub_static, err, err_len) != 0) {

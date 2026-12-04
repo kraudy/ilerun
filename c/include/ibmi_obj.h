@@ -14,6 +14,7 @@
 
 #define IBMI_ERR_MAX 256
 #define IBMI_MAX_FILE (64u * 1024u * 1024u)
+#define IBMI_MAX_SAVF_BYTES (512ULL * 1024ULL * 1024ULL)
 
 struct IbmiSavf;
 

@@ -1027,6 +1027,13 @@ static void dump_stmt(const IbmiIrStmt *s, int depth, FILE *out)
         if (s->u.test_op.expr != NULL) dump_expr(s->u.test_op.expr, out);
         fputc('\n', out);
         break;
+    case IBMI_IR_STMT_MOVEA:
+        fprintf(out, "MOVEA%s ", s->u.movea.pad_p ? "(P)" : "");
+        if (s->u.movea.src != NULL) dump_expr(s->u.movea.src, out);
+        fprintf(out, " -> ");
+        if (s->u.movea.dst != NULL) dump_expr(s->u.movea.dst, out);
+        fputc('\n', out);
+        break;
     }
 }
 

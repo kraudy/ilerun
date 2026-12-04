@@ -168,6 +168,8 @@ int ibmi_setup_set_pep_arg(IbmiSetup *setup, const uint8_t *bytes, size_t len,
 int ibmi_setup_set_pep_args(IbmiSetup *setup, const uint8_t *const *args,
                             const size_t *lens, size_t count,
                             char *err, size_t errlen);
+int ibmi_setup_pep_arg_layout(const IbmiSetup *setup, size_t index,
+                              uint64_t *addr_out, size_t *len_out);
 
 /* Build the loaded image and initial state for one entry. */
 int ibmi_image_build(const IbmiObj *obj, const IbmiSetup *setup, int pep_entry,

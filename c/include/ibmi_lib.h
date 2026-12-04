@@ -182,6 +182,8 @@ typedef struct {
     uint64_t record_count;
 } IbmiObjInfo;
 
+#define IBMI_RESTORE_MAX_WARNINGS 16u
+
 typedef struct {
     size_t pgms;
     size_t srvpgms;
@@ -189,6 +191,9 @@ typedef struct {
     size_t lfs;
     size_t dspfs;
     size_t dtaaras;
+    size_t skipped;
+    size_t warning_count;
+    char warnings[IBMI_RESTORE_MAX_WARNINGS][256];
     uint64_t total_rows;
 } IbmiRestoreReport;
 

@@ -120,6 +120,10 @@ c/build/ibmilib pgload "host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app passw
 # Run IBM i CL build/runtime commands directly (local or PostgreSQL-backed)
 c/build/ibmilib cl --src-root path/to/src /tmp/applib \
   "CRTSQLRPGI OBJ(APPLIB/SQL24OR) SRCSTMF('SQL24OR.pgm.sqlrpgle')"
+
+# Call a compiled native .pgm.so directly from the CLI (no daemon or C harness needed)
+c/build/ibmilib call --lib APPLIB=/tmp/applib --curlib APPLIB APPLIB/MYPGM \
+  --arg str:"HELLO" --arg @/tmp/inbuf.bin --print-args
 ```
 
 ### 2C. Running the Stateless Server & Calling Programs over JSON RPC (`ibmitermd`)
@@ -154,14 +158,22 @@ curl -sf -X POST http://127.0.0.1:8080/api/sql \
 ### 2D. Running Real IBM i `*PGM` / `.savf` Objects (`ppcrun`)
 
 ```sh
-# Execute a real IBM i *PGM from a SAVF with a 96-byte blank-padded EBCDIC PEP arg
-# (96 bytes of EBCDIC space 0x40 = 192 hex chars)
-HEX96="$(printf '40%.0s' $(seq 1 96))"
+# Execute a real IBM i *PGM from a SAVF with EBCDIC PEP args (hex, str:TEXT, or @FILE up to 64 KiB)
+# and dump post-call output buffers via --print-pep-args
 c/build/ppcrun \
   --lib APPLIB=path/to/APP.savf \
   --pgm APPLIB/SQL24OR \
-  --pep-arg "$HEX96" \
+  --pep-arg "$(printf '40%.0s' $(seq 1 96))" \
+  --print-pep-args \
   --service-log /tmp/ppc_service.log
+
+# Direct exported *SRVPGM procedure execution (no wrapper *PGM needed)
+c/build/ppcrun \
+  --lib APPLIB=path/to/APP.savf \
+  --pgm APPLIB/MYSRV \
+  --entry EXPORTED_PROC \
+  --pep-arg str:"INPUT" \
+  --print-pep-args
 
 # Interactive or scripted 5250 DSPF program execution
 c/build/ppcrun \

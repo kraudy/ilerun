@@ -2170,13 +2170,13 @@ int ibmi_setup_set_pep_args(IbmiSetup *setup, const uint8_t *const *args,
         return fail(err, errlen, "out of memory for PEP arguments");
     }
     for (i = 0; i < count; i++) {
-        if (args[i] == NULL || lens[i] == 0 || lens[i] > 128) {
+        if (args[i] == NULL || lens[i] == 0 || lens[i] > 65536u) {
             size_t j;
             for (j = 0; j < i; j++) {
                 free(params[j].bytes);
             }
             free(params);
-            return fail(err, errlen, "PEP argument %zu must be 1..128 bytes", i);
+            return fail(err, errlen, "PEP argument %zu must be 1..65536 bytes", i);
         }
         params[i].bytes = xmalloc(lens[i]);
         if (params[i].bytes == NULL) {
@@ -2197,7 +2197,44 @@ int ibmi_setup_set_pep_args(IbmiSetup *setup, const uint8_t *const *args,
     setup->params = params;
     setup->nparams = count;
     setup->pep_count = count;
+    {
+        uint64_t needed = 0x280u;
+        for (i = 0; i < count; i++) {
+            if (lens[i] > 16u) {
+                needed += ((uint64_t)lens[i] + 15u) & ~(uint64_t)15u;
+            }
+        }
+        if (needed > setup->pep_length) {
+            uint64_t aligned = (needed + 4095u) & ~(uint64_t)4095u;
+            if (aligned <= UINT32_MAX && setup->pep_address <= setup->memory_size
+                    && aligned <= setup->memory_size - setup->pep_address) {
+                setup->pep_length = (uint32_t)aligned;
+            }
+        }
+    }
     return 0;
+}
+
+int ibmi_setup_pep_arg_layout(const IbmiSetup *setup, size_t index,
+                              uint64_t *addr_out, size_t *len_out)
+{
+    uint64_t extra_val;
+    size_t i;
+    if (setup == NULL || index >= setup->nparams) return -1;
+    extra_val = setup->pep_address + 0x280u;
+    for (i = 0; i <= index; i++) {
+        uint64_t desc = setup->pep_address + 0x80u + 0x20u * i;
+        uint64_t val = (setup->params[i].len <= 16u) ? (desc + 0x10u) : extra_val;
+        if (setup->params[i].len > 16u) {
+            extra_val += (setup->params[i].len + 15u) & ~(uint64_t)15u;
+        }
+        if (i == index) {
+            if (addr_out != NULL) *addr_out = val;
+            if (len_out != NULL) *len_out = setup->params[i].len;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int ibmi_setup_set_pep_arg(IbmiSetup *setup, const uint8_t *bytes, size_t len,
@@ -3412,17 +3449,36 @@ static int multi_check_spans(const IbmiImageMember *members,
             free(spans);
             return -1;
         }
-        for (j = 0; j < s->nregions; j++) {
-            const SetupRegion *r = &s->regions[j];
-            uint64_t len = r->length;
-            if (r->address == s->descriptor_base
-                    && m->obj->module_constants_size > len) {
-                len = m->obj->module_constants_size;
+        {
+            int has_data_pool_region = 0;
+            for (j = 0; j < s->nregions; j++) {
+                const SetupRegion *r = &s->regions[j];
+                uint64_t len = r->length;
+                if (r->address == s->descriptor_base
+                        && m->obj->module_constants_size > len) {
+                    len = m->obj->module_constants_size;
+                }
+                if (s->data_pool_base != 0u && strcmp(r->label, "data-pool") == 0
+                        && r->address == s->data_pool_base) {
+                    has_data_pool_region = 1;
+                }
+                if (span_add(&spans, &count, &capacity, i, r->address, len,
+                             r->label, mem_size, err, errlen) != 0) {
+                    free(spans);
+                    return -1;
+                }
             }
-            if (span_add(&spans, &count, &capacity, i, r->address, len,
-                         r->label, mem_size, err, errlen) != 0) {
-                free(spans);
-                return -1;
+            if (s->data_pool_base != 0u && !has_data_pool_region
+                    && s->data_pool_base < mem_size) {
+                uint64_t dplen = 16384u;
+                if (dplen > mem_size - s->data_pool_base) {
+                    dplen = mem_size - s->data_pool_base;
+                }
+                if (span_add(&spans, &count, &capacity, i, s->data_pool_base,
+                             dplen, "data-pool", mem_size, err, errlen) != 0) {
+                    free(spans);
+                    return -1;
+                }
             }
         }
         for (j = 0; j < s->nrecord_buffers; j++) {
@@ -4249,7 +4305,7 @@ static int install_service_activation_slots(IbmiLoaded *image,
                                             size_t n_spans,
                                            char *err, size_t errlen)
 {
-    ServiceSlotTriple triples[16];
+    ServiceSlotTriple triples[65];
     size_t n_triples = 0, i, s, t;
     uint64_t fallback_static_base = 0;
     int static_initialized = 0;
@@ -4676,9 +4732,40 @@ int ibmi_image_build_multi(const IbmiImageMember *members, size_t n_members,
                         || write_span_check(spans, n_spans, i, pool_start,
                                             pool_length, "unknown data pool",
                                             err, errlen) != 0) {
+                    char sym_name[96];
+                    char srv_name[64];
+                    size_t sk = 0u, dn;
+                    sym_name[0] = '\0';
+                    srv_name[0] = '\0';
+                    if (imp->name != NULL) {
+                        for (sk = 0u; sk < imp->name->len && sk + 1u < sizeof(sym_name); sk++) {
+                            uint32_t cp = imp->name->cp[sk];
+                            sym_name[sk] = (cp >= 0x20u && cp < 0x7Fu) ? (char)cp : '?';
+                        }
+                        sym_name[sk] = '\0';
+                    }
+                    if (members[i].obj->has_activation) {
+                        for (dn = 0u; dn < members[i].obj->activation.ndeps; dn++) {
+                            IbmiDepTarget dep;
+                            if (ibmi_obj_dep_target(members[i].obj, dn, &dep) == 0
+                                    && dep.obj_type == 0x0203u) {
+                                if (srv_name[0] == '\0') {
+                                    snprintf(srv_name, sizeof(srv_name), "%s/%s",
+                                             dep.library[0] ? dep.library : "*LIBL", dep.name);
+                                }
+                                if (strcmp(dep.library, "QSYS") != 0) {
+                                    snprintf(srv_name, sizeof(srv_name), "%s/%s",
+                                             dep.library[0] ? dep.library : "*LIBL", dep.name);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     fail(err, errlen, "unresolved imported data extent cannot "
-                         "be established for PBV ordinal %lld",
-                         (long long)imp->ordinal);
+                         "be established for PBV ordinal %lld (srvpgm=%s symbol=%s)",
+                         (long long)imp->ordinal,
+                         srv_name[0] ? srv_name : "<unknown>",
+                         sym_name[0] ? sym_name : "<unnamed>");
                     goto done;
                 }
                 mark_unknown(combined, pool_start, pool_start + pool_length);

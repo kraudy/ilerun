@@ -85,7 +85,7 @@ jobs:
             step5-test step6-test step8-test step9-test step10-test \
             step11-test step12-test step13-test step14-test step15-test \
             step16-test step17-test step18-test step19-test step20-test \
-            step21-test step22-test step23-test fuzz-cleanroom
+            step21-test step22-test step23-test rpg-fixes-test fuzz-cleanroom
 
       - name: Run live PostgreSQL 18 least-privilege, concurrency, collation & SQL gate
         env:
@@ -97,7 +97,7 @@ jobs:
 
       - name: Run sanitizer gates (ASan/UBSan/LSan + TSan, incl. fuzz-cleanroom & live PG 18)
         run: |
-          make -C c fuzz-cleanroom-leak step6-tsan step19-leak step20-leak step21-tsan step23-tsan
+          make -C c fuzz-cleanroom-leak rpg-fixes-leak step6-tsan step19-leak step20-leak step21-tsan step23-tsan
           IBMI_PG_CONNINFO="host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app password=ibmi_app sslmode=disable" \
             make -C c step21-leak step22-leak step23-leak
 

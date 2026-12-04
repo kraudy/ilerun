@@ -22,6 +22,9 @@ typedef struct {
     size_t n_tags;
     size_t n_constants;
     int schema_minor; /* validated manifest minor (0 = 1.0, 1 = 1.1) */
+    uint64_t pep_arg_addrs[16];
+    size_t pep_arg_lens[16];
+    size_t n_pep_args;
 } PpcObjStats;
 
 typedef struct {

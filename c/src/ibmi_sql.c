@@ -1845,11 +1845,12 @@ static int sql_target_create_table(const SqlExecTarget *target,
     }
 }
 
-static int sql_target_open_update(const SqlExecTarget *target,
-                                  const char *qual,
-                                  const char *table, const char *verb,
-                                  IbmiStoreHandle **handle_out,
-                                  char *err, size_t err_size)
+static int sql_target_open_mode(const SqlExecTarget *target,
+                                const char *qual,
+                                const char *table, const char *verb,
+                                IbmiStoreMode mode,
+                                IbmiStoreHandle **handle_out,
+                                char *err, size_t err_size)
 {
     IbmiStoreStatus st;
     if (target->pg != NULL) {
@@ -1858,7 +1859,7 @@ static int sql_target_open_update(const SqlExecTarget *target,
             return -1;
         }
         st = ibmi_store_open_pg_handle(target->pg, schema,
-                                       table, IBMI_STORE_UPDATE,
+                                       table, mode,
                                        handle_out, err, err_size);
         return st == IBMI_STORE_OK ? 0 : -1;
     }
@@ -1871,36 +1872,46 @@ static int sql_target_open_update(const SqlExecTarget *target,
             sql_seterr(err, err_size, "%s %s: path too long", verb, table);
             return -1;
         }
-        st = ibmi_store_open_local_handle(store_path, IBMI_STORE_UPDATE,
+        st = ibmi_store_open_local_handle(store_path, mode,
                                           handle_out, err, err_size);
         return st == IBMI_STORE_OK ? 0 : -1;
     }
 }
 
-static int sql_exec_create_table(const SqlExecTarget *target,
-                                 const char *stmt_start,
-                                 const char **p, char *err, size_t err_size)
+static int sql_target_open_update(const SqlExecTarget *target,
+                                  const char *qual,
+                                  const char *table, const char *verb,
+                                  IbmiStoreHandle **handle_out,
+                                  char *err, size_t err_size)
+{
+    return sql_target_open_mode(target, qual, table, verb, IBMI_STORE_UPDATE,
+                                handle_out, err, err_size);
+}
+
+static int sql_exec_create_table_buf(const SqlExecTarget *target,
+                                     IbmiStoreLayout *layout_p,
+                                     const char *stmt_start,
+                                     const char **p, char *err, size_t err_size)
 {
     IbmiSqlTok t;
-    IbmiStoreLayout layout;
     char qual[IBMI_PG_MAX_IDENT];
     uint32_t offset = 0u;
     const char *stmt_end;
 
-    memset(&layout, 0, sizeof(layout));
+    memset(layout_p, 0, sizeof(*layout_p));
     qual[0] = '\0';
     if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT
             || strcmp(t.text, "TABLE") != 0) {
         sql_seterr(err, err_size, "CREATE: only CREATE TABLE is supported");
         return -1;
     }
-    if (sql_parse_table_name_qual(p, qual, sizeof(qual), layout.name,
+    if (sql_parse_table_name_qual(p, qual, sizeof(qual), layout_p->name,
                                   err, err_size) != 0) {
         return -1;
     }
-    snprintf(layout.format, sizeof(layout.format), "%s", layout.name);
+    snprintf(layout_p->format, sizeof(layout_p->format), "%s", layout_p->name);
     if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_LPAREN) {
-        sql_seterr(err, err_size, "CREATE TABLE %s: expected '('", layout.name);
+        sql_seterr(err, err_size, "CREATE TABLE %s: expected '('", layout_p->name);
         return -1;
     }
 
@@ -1909,7 +1920,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
         if (ibmi_sql_lex_next(p, &first) != IBMI_SQL_TOK_IDENT) {
             sql_seterr(err, err_size,
                        "CREATE TABLE %s: expected column definition or constraint",
-                       layout.name);
+                       layout_p->name);
             return -1;
         }
         /* Table-level [CONSTRAINT name] PRIMARY KEY (col, ...) */
@@ -1919,7 +1930,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                     || ibmi_sql_lex_next(p, &first) != IBMI_SQL_TOK_IDENT) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: malformed CONSTRAINT clause",
-                           layout.name);
+                           layout_p->name);
                 return -1;
             }
         }
@@ -1930,7 +1941,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                     || ibmi_sql_lex_next(p, &kw) != IBMI_SQL_TOK_LPAREN) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: expected PRIMARY KEY (...)",
-                           layout.name);
+                           layout_p->name);
                 return -1;
             }
             for (;;) {
@@ -1939,14 +1950,14 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                 if (ibmi_sql_lex_next(p, &kcol) != IBMI_SQL_TOK_IDENT) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: expected column in PRIMARY KEY",
-                               layout.name);
+                               layout_p->name);
                     return -1;
                 }
-                fidx = sql_find_store_field_idx(&layout, kcol.text);
+                fidx = sql_find_store_field_idx(layout_p, kcol.text);
                 if (fidx < 0) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: PRIMARY KEY column '%s' not found",
-                               layout.name, kcol.text);
+                               layout_p->name, kcol.text);
                     return -1;
                 }
                 if (sql_peek_tok(*p, &next) == IBMI_SQL_TOK_IDENT
@@ -1955,7 +1966,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                     (void)ibmi_sql_lex_next(p, &next);
                     desc = (strcmp(next.text, "DESC") == 0);
                 }
-                if (sql_add_pk_field(&layout, (uint16_t)fidx, desc,
+                if (sql_add_pk_field(layout_p, (uint16_t)fidx, desc,
                                      err, err_size) != 0) {
                     return -1;
                 }
@@ -1967,7 +1978,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                 }
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: expected ',' or ')' in PRIMARY KEY",
-                           layout.name);
+                           layout_p->name);
                 return -1;
             }
         } else {
@@ -1977,10 +1988,10 @@ static int sql_exec_create_table(const SqlExecTarget *target,
             const SqlTypeDesc *td;
             uint32_t fld_idx;
 
-            if (layout.field_count >= IBMI_STORE_MAX_FIELDS) {
+            if (layout_p->field_count >= IBMI_STORE_MAX_FIELDS) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: exceeds %d columns",
-                           layout.name, IBMI_STORE_MAX_FIELDS);
+                           layout_p->name, IBMI_STORE_MAX_FIELDS);
                 return -1;
             }
             {
@@ -1988,17 +1999,17 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                 if (flen == 0u || flen >= IBMI_STORE_MAX_NAME) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: column name '%s' too long",
-                               layout.name, first.text);
+                               layout_p->name, first.text);
                     return -1;
                 }
-                if (sql_find_store_field_idx(&layout, first.text) >= 0) {
+                if (sql_find_store_field_idx(layout_p, first.text) >= 0) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: duplicate column '%s'",
-                               layout.name, first.text);
+                               layout_p->name, first.text);
                     return -1;
                 }
-                fld_idx = (uint32_t)layout.field_count;
-                fld = &layout.fields[fld_idx];
+                fld_idx = (uint32_t)layout_p->field_count;
+                fld = &layout_p->fields[fld_idx];
                 memset(fld, 0, sizeof(*fld));
                 memcpy(fld->name, first.text, flen + 1u);
             }
@@ -2013,7 +2024,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                         || ibmi_sql_lex_next(p, &c2) != IBMI_SQL_TOK_IDENT) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: malformed FOR COLUMN clause",
-                               layout.name);
+                               layout_p->name);
                     return -1;
                 }
             }
@@ -2021,7 +2032,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
             if (ibmi_sql_lex_next(p, &type_tok) != IBMI_SQL_TOK_IDENT) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: expected type for column '%s'",
-                           layout.name, fld->name);
+                           layout_p->name, fld->name);
                 return -1;
             }
             /* Handle CHAR VARYING / CHARACTER VARYING */
@@ -2036,7 +2047,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
             if (td == NULL) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: unsupported type '%s' on column '%s'",
-                           layout.name, type_tok.text, fld->name);
+                           layout_p->name, type_tok.text, fld->name);
                 return -1;
             }
             fld->type = td->field_type;
@@ -2054,7 +2065,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                             || ibmi_sql_lex_next(p, &rpar) != IBMI_SQL_TOK_RPAREN) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: invalid length on column '%s'",
-                                   layout.name, fld->name);
+                                   layout_p->name, fld->name);
                         return -1;
                     }
                     fld->length = (td->kind == SQL_TYPE_VARCHAR)
@@ -2063,7 +2074,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                 } else if (td->kind == SQL_TYPE_VARCHAR) {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: VARCHAR column '%s' requires (length)",
-                               layout.name, fld->name);
+                               layout_p->name, fld->name);
                     return -1;
                 }
             } else if (td->kind == SQL_TYPE_DECIMAL
@@ -2078,7 +2089,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                             || (uint64_t)ptok.num_val > max_prec) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: invalid precision on '%s'",
-                                   layout.name, fld->name);
+                                   layout_p->name, fld->name);
                         return -1;
                     }
                     prec = (uint32_t)ptok.num_val;
@@ -2090,14 +2101,14 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                                 || ibmi_sql_lex_next(p, &rpar) != IBMI_SQL_TOK_RPAREN) {
                             sql_seterr(err, err_size,
                                        "CREATE TABLE %s: invalid scale on '%s'",
-                                       layout.name, fld->name);
+                                       layout_p->name, fld->name);
                             return -1;
                         }
                         scale = (uint32_t)stok.num_val;
                     } else if (sep.kind != IBMI_SQL_TOK_RPAREN) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: expected ',' or ')' on '%s'",
-                                   layout.name, fld->name);
+                                   layout_p->name, fld->name);
                         return -1;
                     }
                     fld->digits = prec;
@@ -2111,12 +2122,12 @@ static int sql_exec_create_table(const SqlExecTarget *target,
             if (offset + fld->length > IBMI_STORE_MAX_RECORD_LENGTH) {
                 sql_seterr(err, err_size,
                            "CREATE TABLE %s: record length exceeds %d",
-                           layout.name, IBMI_STORE_MAX_RECORD_LENGTH);
+                           layout_p->name, IBMI_STORE_MAX_RECORD_LENGTH);
                 return -1;
             }
             fld->offset = offset;
             offset += fld->length;
-            layout.field_count++;
+            layout_p->field_count++;
 
             /* Optional inline column qualifiers: NOT NULL, NULL, PRIMARY KEY,
              * DEFAULT <lit>, CCSID <n> */
@@ -2128,7 +2139,7 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                             || strcmp(nul.text, "NULL") != 0) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: expected NULL after NOT",
-                                   layout.name);
+                                   layout_p->name);
                         return -1;
                     }
                 } else if (strcmp(peek.text, "NULL") == 0) {
@@ -2140,10 +2151,10 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                             || strcmp(key_tok.text, "KEY") != 0) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: expected KEY after PRIMARY",
-                                   layout.name);
+                                   layout_p->name);
                         return -1;
                     }
-                    if (sql_add_pk_field(&layout, (uint16_t)fld_idx, 0,
+                    if (sql_add_pk_field(layout_p, (uint16_t)fld_idx, 0,
                                          err, err_size) != 0) {
                         return -1;
                     }
@@ -2159,13 +2170,13 @@ static int sql_exec_create_table(const SqlExecTarget *target,
                     if (ibmi_sql_lex_next(p, &ccsid) != IBMI_SQL_TOK_NUMBER) {
                         sql_seterr(err, err_size,
                                    "CREATE TABLE %s: expected CCSID number",
-                                   layout.name);
+                                   layout_p->name);
                         return -1;
                     }
                 } else {
                     sql_seterr(err, err_size,
                                "CREATE TABLE %s: unexpected column qualifier '%s'",
-                               layout.name, peek.text);
+                               layout_p->name, peek.text);
                     return -1;
                 }
             }
@@ -2179,24 +2190,39 @@ static int sql_exec_create_table(const SqlExecTarget *target,
         }
         sql_seterr(err, err_size,
                    "CREATE TABLE %s: expected ',' or ')' after column list",
-                   layout.name);
+                   layout_p->name);
         return -1;
     }
 
-    if (layout.field_count == 0u) {
+    if (layout_p->field_count == 0u) {
         sql_seterr(err, err_size, "CREATE TABLE %s: table has no columns",
-                   layout.name);
+                   layout_p->name);
         return -1;
     }
-    layout.record_length = offset;
+    layout_p->record_length = offset;
     stmt_end = *p;
     sql_sha256_hex(stmt_start, (size_t)(stmt_end - stmt_start),
-                   layout.dds_sha256);
+                   layout_p->dds_sha256);
 
-    if (sql_target_create_table(target, qual, &layout, err, err_size) != 0) {
+    if (sql_target_create_table(target, qual, layout_p, err, err_size) != 0) {
         return -1;
     }
     return 0;
+}
+
+static int sql_exec_create_table(const SqlExecTarget *target,
+                                 const char *stmt_start,
+                                 const char **p, char *err, size_t err_size)
+{
+    IbmiStoreLayout *layout_p = (IbmiStoreLayout *)calloc(1u, sizeof(*layout_p));
+    int rc;
+    if (layout_p == NULL) {
+        sql_seterr(err, err_size, "CREATE TABLE: out of memory");
+        return -1;
+    }
+    rc = sql_exec_create_table_buf(target, layout_p, stmt_start, p, err, err_size);
+    free(layout_p);
+    return rc;
 }
 
 static int sql_exec_insert(const SqlExecTarget *target, const char **p,
@@ -2378,7 +2404,7 @@ static int sql_exec_update(const SqlExecTarget *target, const char **p,
     char table[IBMI_STORE_MAX_NAME];
     IbmiStoreHandle *store = NULL;
     const IbmiStoreLayout *layout;
-    SqlSetItem sets[IBMI_STORE_MAX_FIELDS];
+    SqlSetItem *sets = NULL;
     size_t set_count = 0u;
     SqlWherePred preds[SQL_SCRIPT_MAX_PREDS];
     size_t pred_count = 0u;
@@ -2389,15 +2415,21 @@ static int sql_exec_update(const SqlExecTarget *target, const char **p,
     int touches_key = 0;
     int rc = -1;
 
+    sets = (SqlSetItem *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*sets));
+    if (sets == NULL) {
+        sql_seterr(err, err_size, "UPDATE: out of memory");
+        return -1;
+    }
+
     {
         char qual[IBMI_PG_MAX_IDENT];
         if (sql_parse_table_name_qual(p, qual, sizeof(qual), table,
                                       err, err_size) != 0) {
-            return -1;
+            goto done;
         }
         if (sql_target_open_update(target, qual, table, "UPDATE", &store,
                                    err, err_size) != 0) {
-            return -1;
+            goto done;
         }
     }
     layout = ibmi_store_h_layout(store);
@@ -2529,6 +2561,7 @@ static int sql_exec_update(const SqlExecTarget *target, const char **p,
     rc = 0;
 
 done:
+    free(sets);
     free(seen);
     free(orig);
     free(next);
@@ -2627,7 +2660,8 @@ typedef enum {
     SQL_STMT_CREATE = 1,
     SQL_STMT_INSERT,
     SQL_STMT_UPDATE,
-    SQL_STMT_DELETE
+    SQL_STMT_DELETE,
+    SQL_STMT_BEGIN
 } SqlStmtKind;
 
 typedef struct {
@@ -2639,7 +2673,8 @@ static const SqlStmtDesc sql_stmt_descs[] = {
     {"CREATE", SQL_STMT_CREATE},
     {"INSERT", SQL_STMT_INSERT},
     {"UPDATE", SQL_STMT_UPDATE},
-    {"DELETE", SQL_STMT_DELETE}
+    {"DELETE", SQL_STMT_DELETE},
+    {"BEGIN",  SQL_STMT_BEGIN}
 };
 
 static SqlStmtKind sql_lookup_stmt_kind(const char *verb)
@@ -2651,6 +2686,634 @@ static SqlStmtKind sql_lookup_stmt_kind(const char *verb)
         }
     }
     return (SqlStmtKind)0;
+}
+
+static int sql_exec_begin_block(const SqlExecTarget *target, const char **p,
+                                unsigned depth, char *err, size_t err_size);
+
+static int sql_sb_append_n(char **buf, size_t *len, size_t *cap,
+                           const char *s, size_t n)
+{
+    if (*len + n + 1u > *cap) {
+        size_t ncap = (*cap == 0u) ? 512u : (*cap * 2u);
+        char *nb;
+        while (ncap < *len + n + 1u) ncap *= 2u;
+        nb = (char *)realloc(*buf, ncap);
+        if (nb == NULL) return -1;
+        *buf = nb;
+        *cap = ncap;
+    }
+    if (n > 0u) memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+static char *sql_format_field_literal_alloc(const IbmiStoreLayout *layout,
+                                            const uint8_t *rec, int field_idx)
+{
+    const IbmiStoreField *fld;
+    if (field_idx < 0 || (size_t)field_idx >= layout->field_count) {
+        return NULL;
+    }
+    fld = &layout->fields[field_idx];
+    if (fld->type == IBMI_FIELD_PACKED || fld->type == IBMI_FIELD_ZONED) {
+        /* Exact BCD digit formatting supporting full 1..63 precision without 64-bit overflow */
+        char digits[128];
+        size_t nd = 0u, first_nz = 0u, i;
+        int neg = 0;
+        const uint8_t *fp;
+        char *res;
+        size_t rpos = 0u;
+        if ((uint64_t)fld->offset + fld->length > layout->record_length || fld->length == 0u) {
+            return NULL;
+        }
+        fp = rec + fld->offset;
+        if (fld->type == IBMI_FIELD_PACKED) {
+            uint8_t sign = (uint8_t)(fp[fld->length - 1u] & 0x0Fu);
+            if (sign == 0x0Du || sign == 0x0Bu) neg = 1;
+            for (i = 0u; i < fld->length; i++) {
+                uint8_t hi = (uint8_t)((fp[i] >> 4) & 0x0Fu);
+                uint8_t lo = (uint8_t)(fp[i] & 0x0Fu);
+                if (hi > 9u) return NULL;
+                if (nd < sizeof(digits) - 1u) digits[nd++] = (char)('0' + hi);
+                if (i + 1u < fld->length) {
+                    if (lo > 9u) return NULL;
+                    if (nd < sizeof(digits) - 1u) digits[nd++] = (char)('0' + lo);
+                }
+            }
+        } else {
+            uint8_t sign = (uint8_t)((fp[fld->length - 1u] >> 4) & 0x0Fu);
+            if (sign == 0x0Du || sign == 0x0Bu) neg = 1;
+            for (i = 0u; i < fld->length; i++) {
+                uint8_t d = (uint8_t)(fp[i] & 0x0Fu);
+                if (d > 9u) return NULL;
+                if (nd < sizeof(digits) - 1u) digits[nd++] = (char)('0' + d);
+            }
+        }
+        digits[nd] = '\0';
+        res = (char *)malloc(nd + fld->decimals + 8u);
+        if (res == NULL) return NULL;
+        {
+            int all_zero = 1;
+            for (i = 0u; i < nd; i++) {
+                if (digits[i] != '0') { all_zero = 0; break; }
+            }
+            if (all_zero) neg = 0;
+        }
+        if (neg) res[rpos++] = '-';
+        if (fld->decimals == 0u) {
+            while (first_nz + 1u < nd && digits[first_nz] == '0') first_nz++;
+            memcpy(res + rpos, digits + first_nz, nd - first_nz);
+            rpos += nd - first_nz;
+        } else if (fld->decimals >= nd) {
+            size_t pad = (size_t)fld->decimals - nd;
+            res[rpos++] = '0';
+            res[rpos++] = '.';
+            memset(res + rpos, '0', pad);
+            rpos += pad;
+            memcpy(res + rpos, digits, nd);
+            rpos += nd;
+        } else {
+            size_t int_end = nd - (size_t)fld->decimals;
+            while (first_nz + 1u < int_end && digits[first_nz] == '0') first_nz++;
+            memcpy(res + rpos, digits + first_nz, int_end - first_nz);
+            rpos += int_end - first_nz;
+            res[rpos++] = '.';
+            memcpy(res + rpos, digits + int_end, (size_t)fld->decimals);
+            rpos += (size_t)fld->decimals;
+        }
+        res[rpos] = '\0';
+        return res;
+    }
+    if (fld->type == IBMI_FIELD_BIN) {
+        int64_t val = 0;
+        char *res;
+        if (ibmi_sql_decode_store_field_num(rec, layout->record_length, fld, &val) != 0) {
+            return NULL;
+        }
+        res = (char *)malloc(32u);
+        if (res == NULL) return NULL;
+        snprintf(res, 32u, "%lld", (long long)val);
+        return res;
+    }
+    {
+        size_t raw_cap = (size_t)fld->length + 32u;
+        char *raw = (char *)malloc(raw_cap);
+        char *out;
+        size_t rlen, ocap, i, o = 0u;
+        if (raw == NULL) return NULL;
+        if (ibmi_sql_decode_store_field_str(rec, layout->record_length, fld,
+                                            raw, raw_cap) != 0) {
+            free(raw);
+            return NULL;
+        }
+        rlen = strlen(raw);
+        ocap = rlen * 2u + 4u;
+        out = (char *)malloc(ocap);
+        if (out == NULL) {
+            free(raw);
+            return NULL;
+        }
+        out[o++] = '\'';
+        for (i = 0u; i < rlen; i++) {
+            if (raw[i] == '\'') out[o++] = '\'';
+            out[o++] = raw[i];
+        }
+        out[o++] = '\'';
+        out[o] = '\0';
+        free(raw);
+        return out;
+    }
+}
+
+typedef struct {
+    char col_name[IBMI_STORE_MAX_NAME];
+    char alias[IBMI_STORE_MAX_NAME];
+    int field_idx;
+} SqlForCol;
+
+static char *sql_subst_for_row(const char *body, size_t body_len,
+                               const char *row_var,
+                               const IbmiStoreLayout *layout,
+                               const uint8_t *rec,
+                               const SqlForCol *cols, size_t ncol,
+                               char *err, size_t err_size)
+{
+    char *out = NULL;
+    size_t olen = 0u, ocap = 0u;
+    size_t i = 0u;
+    size_t rv_len = strlen(row_var);
+
+    if (sql_sb_append_n(&out, &olen, &ocap, "", 0u) != 0) {
+        sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+        return NULL;
+    }
+    while (i < body_len) {
+        /* Copy -- line comments verbatim */
+        if (body[i] == '-' && i + 1u < body_len && body[i + 1u] == '-') {
+            size_t start = i;
+            i += 2u;
+            while (i < body_len && body[i] != '\n') i++;
+            if (i < body_len && body[i] == '\n') i++;
+            if (sql_sb_append_n(&out, &olen, &ocap, body + start, i - start) != 0) {
+                free(out);
+                sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+                return NULL;
+            }
+            continue;
+        }
+        /* Copy block comments verbatim */
+        if (body[i] == '/' && i + 1u < body_len && body[i + 1u] == '*') {
+            size_t start = i;
+            i += 2u;
+            while (i + 1u < body_len && !(body[i] == '*' && body[i + 1u] == '/')) i++;
+            if (i + 1u < body_len) i += 2u;
+            else i = body_len;
+            if (sql_sb_append_n(&out, &olen, &ocap, body + start, i - start) != 0) {
+                free(out);
+                sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+                return NULL;
+            }
+            continue;
+        }
+        /* Copy single-quoted strings and double-quoted identifiers verbatim */
+        if (body[i] == '\'' || body[i] == '"') {
+            char q = body[i];
+            size_t start = i++;
+            while (i < body_len) {
+                if (body[i] == q) {
+                    i++;
+                    if (i < body_len && body[i] == q) { i++; continue; }
+                    break;
+                }
+                i++;
+            }
+            if (sql_sb_append_n(&out, &olen, &ocap, body + start, i - start) != 0) {
+                free(out);
+                sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+                return NULL;
+            }
+            continue;
+        }
+        /* Match <row_var>.<col> outside identifiers */
+        if (i + rv_len + 1u < body_len
+                && (i == 0u || !ibmi_sql_is_ident_char(body[i - 1u]))
+                && body[i + rv_len] == '.') {
+            size_t k;
+            int eq = 1;
+            for (k = 0u; k < rv_len; k++) {
+                if (toupper((unsigned char)body[i + k]) != (unsigned char)row_var[k]) {
+                    eq = 0; break;
+                }
+            }
+            if (eq) {
+                size_t cstart = i + rv_len + 1u;
+                size_t cend = cstart;
+                char cname[IBMI_STORE_MAX_NAME];
+                size_t clen;
+                int fidx = -1;
+                while (cend < body_len && ibmi_sql_is_ident_char(body[cend])) cend++;
+                clen = cend - cstart;
+                if (clen > 0u && clen < sizeof(cname)) {
+                    for (k = 0u; k < clen; k++) {
+                        cname[k] = (char)toupper((unsigned char)body[cstart + k]);
+                    }
+                    cname[clen] = '\0';
+                    for (k = 0u; k < ncol; k++) {
+                        if (strcmp(cols[k].alias, cname) == 0) {
+                            fidx = cols[k].field_idx;
+                            break;
+                        }
+                    }
+                    if (fidx < 0) {
+                        fidx = sql_find_store_field_idx(layout, cname);
+                    }
+                    if (fidx < 0) {
+                        free(out);
+                        sql_seterr(err, err_size, "FOR %s: unknown row field '%s.%s'",
+                                   row_var, row_var, cname);
+                        return NULL;
+                    }
+                    {
+                        char *lit = sql_format_field_literal_alloc(layout, rec, fidx);
+                        if (lit == NULL
+                                || sql_sb_append_n(&out, &olen, &ocap, lit, strlen(lit)) != 0) {
+                            free(lit);
+                            free(out);
+                            sql_seterr(err, err_size, "FOR %s: failed formatting field '%s'",
+                                       row_var, cname);
+                            return NULL;
+                        }
+                        free(lit);
+                        i = cend;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (sql_sb_append_n(&out, &olen, &ocap, body + i, 1u) != 0) {
+            free(out);
+            sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+            return NULL;
+        }
+        i++;
+    }
+    return out;
+}
+
+static int sql_exec_for_loop(const SqlExecTarget *target, const char **p,
+                             unsigned depth, char *err, size_t err_size)
+{
+    IbmiSqlTok t;
+    char row_var[IBMI_STORE_MAX_NAME];
+    char table[IBMI_STORE_MAX_NAME];
+    char qual[IBMI_PG_MAX_IDENT];
+    IbmiStoreHandle *store = NULL;
+    IbmiStoreLayout *layout_copy = NULL;
+    SqlForCol *cols = NULL;
+    size_t ncol = 0u;
+    int select_all = 0;
+    SqlWherePred preds[SQL_SCRIPT_MAX_PREDS];
+    size_t pred_count = 0u;
+    const char *body_start = NULL, *body_end = NULL;
+    uint8_t *rows_buf = NULL;
+    size_t n_rows = 0u, rows_cap = 0u;
+    uint8_t *rec = NULL;
+    IbmiStoreStatus st;
+    int rc = -1;
+    size_t ri;
+
+    if (depth > 16u) {
+        sql_seterr(err, err_size, "FOR loop nesting too deep");
+        return -1;
+    }
+    if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strlen(t.text) >= sizeof(row_var)) {
+        sql_seterr(err, err_size, "FOR: expected valid loop variable name");
+        return -1;
+    }
+    memcpy(row_var, t.text, strlen(t.text) + 1u);
+    if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "AS") != 0) {
+        sql_seterr(err, err_size, "FOR %s: expected AS", row_var);
+        return -1;
+    }
+    if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT) {
+        sql_seterr(err, err_size, "FOR %s: expected cursor name or SELECT", row_var);
+        return -1;
+    }
+    if (strcmp(t.text, "SELECT") != 0) {
+        /* <cursor_name> CURSOR FOR SELECT */
+        if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "CURSOR") != 0
+                || ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "FOR") != 0
+                || ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "SELECT") != 0) {
+            sql_seterr(err, err_size, "FOR %s: expected CURSOR FOR SELECT", row_var);
+            return -1;
+        }
+    }
+
+    /* Parse select list */
+    cols = (SqlForCol *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*cols));
+    if (cols == NULL) {
+        sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+        return -1;
+    }
+    if (sql_peek_tok(*p, &t) == IBMI_SQL_TOK_STAR) {
+        (void)ibmi_sql_lex_next(p, &t);
+        select_all = 1;
+    } else {
+        for (;;) {
+            IbmiSqlTok cname, next;
+            if (ncol >= IBMI_STORE_MAX_FIELDS) {
+                sql_seterr(err, err_size, "FOR %s: too many SELECT columns", row_var);
+                goto done;
+            }
+            if (ibmi_sql_lex_next(p, &cname) != IBMI_SQL_TOK_IDENT) {
+                sql_seterr(err, err_size, "FOR %s: expected column name in SELECT", row_var);
+                goto done;
+            }
+            /* Skip optional qualifier prefix tbl.col */
+            if (sql_peek_tok(*p, &next) == IBMI_SQL_TOK_DOT) {
+                (void)ibmi_sql_lex_next(p, &next);
+                if (ibmi_sql_lex_next(p, &cname) != IBMI_SQL_TOK_IDENT) {
+                    sql_seterr(err, err_size, "FOR %s: expected column name after '.'", row_var);
+                    goto done;
+                }
+            }
+            if (strlen(cname.text) >= sizeof(cols[ncol].col_name)) {
+                sql_seterr(err, err_size, "FOR %s: column name too long", row_var);
+                goto done;
+            }
+            memcpy(cols[ncol].col_name, cname.text, strlen(cname.text) + 1u);
+            memcpy(cols[ncol].alias, cname.text, strlen(cname.text) + 1u);
+            cols[ncol].field_idx = -1;
+            if (sql_peek_tok(*p, &next) == IBMI_SQL_TOK_IDENT && strcmp(next.text, "AS") == 0) {
+                (void)ibmi_sql_lex_next(p, &next);
+                if (ibmi_sql_lex_next(p, &next) != IBMI_SQL_TOK_IDENT
+                        || strlen(next.text) >= sizeof(cols[ncol].alias)) {
+                    sql_seterr(err, err_size, "FOR %s: expected valid alias after AS", row_var);
+                    goto done;
+                }
+                memcpy(cols[ncol].alias, next.text, strlen(next.text) + 1u);
+            }
+            ncol++;
+            if (sql_peek_tok(*p, &next) == IBMI_SQL_TOK_COMMA) {
+                (void)ibmi_sql_lex_next(p, &next);
+                continue;
+            }
+            break;
+        }
+    }
+
+    if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "FROM") != 0) {
+        sql_seterr(err, err_size, "FOR %s: expected FROM", row_var);
+        goto done;
+    }
+    if (sql_parse_table_name_qual(p, qual, sizeof(qual), table, err, err_size) != 0) {
+        goto done;
+    }
+    if (sql_target_open_mode(target, qual, table, "FOR SELECT", IBMI_STORE_INPUT,
+                             &store, err, err_size) != 0) {
+        goto done;
+    }
+    layout_copy = (IbmiStoreLayout *)malloc(sizeof(*layout_copy));
+    if (layout_copy == NULL) {
+        sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+        goto done;
+    }
+    *layout_copy = *ibmi_store_h_layout(store);
+
+    if (select_all) {
+        size_t fi;
+        ncol = layout_copy->field_count;
+        for (fi = 0u; fi < ncol; fi++) {
+            snprintf(cols[fi].col_name, sizeof(cols[fi].col_name), "%s", layout_copy->fields[fi].name);
+            snprintf(cols[fi].alias, sizeof(cols[fi].alias), "%s", layout_copy->fields[fi].name);
+            cols[fi].field_idx = (int)fi;
+        }
+    } else {
+        size_t ci;
+        for (ci = 0u; ci < ncol; ci++) {
+            int fidx = sql_find_store_field_idx(layout_copy, cols[ci].col_name);
+            if (fidx < 0) {
+                sql_seterr(err, err_size, "FOR %s: unknown column '%s' in %s",
+                           row_var, cols[ci].col_name, table);
+                goto done;
+            }
+            cols[ci].field_idx = fidx;
+        }
+    }
+
+    if (sql_parse_where_clause(p, layout_copy, preds, &pred_count, err, err_size) != 0) {
+        goto done;
+    }
+    if (ibmi_sql_lex_next(p, &t) != IBMI_SQL_TOK_IDENT || strcmp(t.text, "DO") != 0) {
+        sql_seterr(err, err_size, "FOR %s: expected DO", row_var);
+        goto done;
+    }
+
+    /* Scan body tokens up to matching END FOR */
+    body_start = *p;
+    {
+        unsigned for_depth = 1u;
+        unsigned beg_depth = 0u;
+        for (;;) {
+            IbmiSqlTok bt;
+            const char *tok_pos = *p;
+            if (ibmi_sql_lex_next(p, &bt) == IBMI_SQL_TOK_EOF) {
+                sql_seterr(err, err_size, "FOR %s: missing END FOR", row_var);
+                goto done;
+            }
+            if (bt.kind == IBMI_SQL_TOK_IDENT) {
+                if (strcmp(bt.text, "BEGIN") == 0) {
+                    beg_depth++;
+                } else if (strcmp(bt.text, "FOR") == 0) {
+                    /* Only count loop-starting FOR (not CURSOR FOR) */
+                    IbmiSqlTok nxt;
+                    if (sql_peek_tok(*p, &nxt) == IBMI_SQL_TOK_IDENT
+                            && strcmp(nxt.text, "SELECT") != 0) {
+                        const char *sp2 = *p;
+                        IbmiSqlTok t1, t2;
+                        (void)ibmi_sql_lex_next(&sp2, &t1);
+                        if (ibmi_sql_lex_next(&sp2, &t2) == IBMI_SQL_TOK_IDENT
+                                && strcmp(t2.text, "AS") == 0) {
+                            for_depth++;
+                        }
+                    }
+                } else if (strcmp(bt.text, "END") == 0) {
+                    IbmiSqlTok nxt;
+                    if (sql_peek_tok(*p, &nxt) == IBMI_SQL_TOK_IDENT
+                            && strcmp(nxt.text, "FOR") == 0) {
+                        if (for_depth == 1u && beg_depth == 0u) {
+                            body_end = tok_pos;
+                            (void)ibmi_sql_lex_next(p, &nxt); /* consume FOR */
+                            break;
+                        }
+                        if (for_depth > 1u) for_depth--;
+                        (void)ibmi_sql_lex_next(p, &nxt);
+                    } else if (beg_depth > 0u) {
+                        beg_depth--;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Materialize matching rows and close source store before executing body DML */
+    rec = (uint8_t *)malloc(layout_copy->record_length);
+    if (rec == NULL) {
+        sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+        goto done;
+    }
+    if (ibmi_store_h_rewind(store) != IBMI_STORE_OK) {
+        sql_seterr(err, err_size, "FOR %s: rewind failed", row_var);
+        goto done;
+    }
+    while ((st = ibmi_store_h_read(store, rec, layout_copy->record_length, NULL)) == IBMI_STORE_OK) {
+        int match = sql_eval_where(layout_copy, rec, preds, pred_count, err, err_size);
+        if (match < 0) goto done;
+        if (!match) continue;
+        if (n_rows == rows_cap) {
+            size_t ncap = (rows_cap == 0u) ? 16u : (rows_cap * 2u);
+            uint8_t *nb = (uint8_t *)realloc(rows_buf, ncap * (size_t)layout_copy->record_length);
+            if (nb == NULL) {
+                sql_seterr(err, err_size, "FOR %s: out of memory", row_var);
+                goto done;
+            }
+            rows_buf = nb;
+            rows_cap = ncap;
+        }
+        memcpy(rows_buf + n_rows * (size_t)layout_copy->record_length, rec, layout_copy->record_length);
+        n_rows++;
+    }
+    if (st != IBMI_STORE_EOF) {
+        sql_seterr(err, err_size, "FOR %s: read failed (%s)", row_var, ibmi_store_status_name(st));
+        goto done;
+    }
+    (void)ibmi_store_h_close(store);
+    store = NULL;
+
+    /* Execute loop body once per materialized row */
+    for (ri = 0u; ri < n_rows; ri++) {
+        const uint8_t *row_rec = rows_buf + ri * (size_t)layout_copy->record_length;
+        char *subst = sql_subst_for_row(body_start, (size_t)(body_end - body_start),
+                                        row_var, layout_copy, row_rec, cols, ncol,
+                                        err, err_size);
+        const char *bp;
+        if (subst == NULL) {
+            goto done;
+        }
+        bp = subst;
+        /* Execute body statements until EOF */
+        for (;;) {
+            IbmiSqlTok bv, bsep;
+            const char *bstmt;
+            SqlStmtKind bkind;
+            int brc = -1;
+            if (sql_skip_ws_and_comments(&bp) != 0) {
+                free(subst);
+                sql_seterr(err, err_size, "FOR %s: unterminated comment", row_var);
+                goto done;
+            }
+            bstmt = bp;
+            if (ibmi_sql_lex_next(&bp, &bv) == IBMI_SQL_TOK_EOF) break;
+            if (bv.kind == IBMI_SQL_TOK_SEMI) continue;
+            if (bv.kind != IBMI_SQL_TOK_IDENT) {
+                free(subst);
+                sql_seterr(err, err_size, "FOR %s: expected SQL keyword, got '%s'", row_var, bv.text);
+                goto done;
+            }
+            if (strcmp(bv.text, "FOR") == 0) {
+                brc = sql_exec_for_loop(target, &bp, depth + 1u, err, err_size);
+            } else {
+                bkind = sql_lookup_stmt_kind(bv.text);
+                switch (bkind) {
+                case SQL_STMT_CREATE: brc = sql_exec_create_table(target, bstmt, &bp, err, err_size); break;
+                case SQL_STMT_INSERT: brc = sql_exec_insert(target, &bp, err, err_size); break;
+                case SQL_STMT_UPDATE: brc = sql_exec_update(target, &bp, err, err_size); break;
+                case SQL_STMT_DELETE: brc = sql_exec_delete(target, &bp, err, err_size); break;
+                case SQL_STMT_BEGIN:  brc = sql_exec_begin_block(target, &bp, depth + 1u, err, err_size); break;
+                default:
+                    sql_seterr(err, err_size, "FOR %s: unsupported SQL statement '%s'", row_var, bv.text);
+                    brc = -1;
+                    break;
+                }
+            }
+            if (brc != 0) {
+                free(subst);
+                goto done;
+            }
+            if (sql_peek_tok(bp, &bsep) == IBMI_SQL_TOK_SEMI) {
+                (void)ibmi_sql_lex_next(&bp, &bsep);
+            }
+        }
+        free(subst);
+    }
+    rc = 0;
+
+done:
+    free(layout_copy);
+    free(rec);
+    free(rows_buf);
+    free(cols);
+    if (store != NULL) {
+        (void)ibmi_store_h_close(store);
+    }
+    return rc;
+}
+
+static int sql_exec_begin_block(const SqlExecTarget *target, const char **p,
+                                unsigned depth, char *err, size_t err_size)
+{
+    IbmiSqlTok peek;
+    if (depth > 16u) {
+        sql_seterr(err, err_size, "BEGIN block nesting too deep");
+        return -1;
+    }
+    if (sql_peek_tok(*p, &peek) == IBMI_SQL_TOK_IDENT && strcmp(peek.text, "ATOMIC") == 0) {
+        (void)ibmi_sql_lex_next(p, &peek);
+    }
+    for (;;) {
+        IbmiSqlTok verb, sep;
+        const char *stmt_start;
+        SqlStmtKind kind;
+        int rc = -1;
+        if (sql_skip_ws_and_comments(p) != 0) {
+            sql_seterr(err, err_size, "BEGIN: unterminated block comment");
+            return -1;
+        }
+        stmt_start = *p;
+        if (ibmi_sql_lex_next(p, &verb) == IBMI_SQL_TOK_EOF) {
+            sql_seterr(err, err_size, "BEGIN: missing END");
+            return -1;
+        }
+        if (verb.kind == IBMI_SQL_TOK_SEMI) continue;
+        if (verb.kind != IBMI_SQL_TOK_IDENT) {
+            sql_seterr(err, err_size, "BEGIN: expected SQL keyword, got '%s'", verb.text);
+            return -1;
+        }
+        if (strcmp(verb.text, "END") == 0) {
+            return 0;
+        }
+        if (strcmp(verb.text, "FOR") == 0) {
+            rc = sql_exec_for_loop(target, p, depth + 1u, err, err_size);
+        } else {
+            kind = sql_lookup_stmt_kind(verb.text);
+            switch (kind) {
+            case SQL_STMT_CREATE: rc = sql_exec_create_table(target, stmt_start, p, err, err_size); break;
+            case SQL_STMT_INSERT: rc = sql_exec_insert(target, p, err, err_size); break;
+            case SQL_STMT_UPDATE: rc = sql_exec_update(target, p, err, err_size); break;
+            case SQL_STMT_DELETE: rc = sql_exec_delete(target, p, err, err_size); break;
+            case SQL_STMT_BEGIN:  rc = sql_exec_begin_block(target, p, depth + 1u, err, err_size); break;
+            default:
+                sql_seterr(err, err_size, "BEGIN: unsupported SQL statement '%s'", verb.text);
+                return -1;
+            }
+        }
+        if (rc != 0) return -1;
+        if (sql_peek_tok(*p, &sep) == IBMI_SQL_TOK_SEMI) {
+            (void)ibmi_sql_lex_next(p, &sep);
+        }
+    }
 }
 
 static int sql_exec_script_target(const SqlExecTarget *target,
@@ -2711,6 +3374,9 @@ static int sql_exec_script_target(const SqlExecTarget *target,
             break;
         case SQL_STMT_DELETE:
             rc = sql_exec_delete(target, &p, local_err, sizeof(local_err));
+            break;
+        case SQL_STMT_BEGIN:
+            rc = sql_exec_begin_block(target, &p, 0u, local_err, sizeof(local_err));
             break;
         default:
             sql_seterr(err, err_size,

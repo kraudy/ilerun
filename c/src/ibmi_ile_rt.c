@@ -2839,7 +2839,7 @@ static int rt_sql_try_pg_dml_pushdown(IbmiRpgSql *sql, const char *sql_text,
     char **str_bufs = NULL;
     int64_t rows_aff = 0;
     int trc, drc;
-    IbmiStoreLayout target_layout;
+    IbmiStoreLayout *target_layout = NULL;
     int has_layout = 0;
     char dml_lib[32], dml_tbl[32];
 
@@ -2867,23 +2867,28 @@ static int rt_sql_try_pg_dml_pushdown(IbmiRpgSql *sql, const char *sql_text,
                     || strcmp(vtok.text, "UPDATE") == 0)) {
             const char *tschema = ibmi_job_resolve_pg_schema(
                 sql->job, dml_lib[0] ? dml_lib : NULL, 0, NULL, 0u);
-            if (tschema != NULL
-                    && ibmi_pg_load_meta(sql->job->pg, tschema, dml_tbl,
-                                         &target_layout, NULL, 0u) == 0) {
-                has_layout = 1;
+            if (tschema != NULL) {
+                target_layout = (IbmiStoreLayout *)calloc(1u, sizeof(*target_layout));
+                if (target_layout != NULL
+                        && ibmi_pg_load_meta(sql->job->pg, tschema, dml_tbl,
+                                             target_layout, NULL, 0u) == 0) {
+                    has_layout = 1;
+                }
             }
         }
     }
 
     pg_sql = (char *)malloc(8192u);
     if (pg_sql == NULL) {
+        free(target_layout);
         return 1;
     }
     err[0] = '\0';
     trc = ibmi_pg_translate_dml_sql_ex(sql_text, schema, qtemp_schema,
-                                       has_layout ? &target_layout : NULL,
+                                       has_layout ? target_layout : NULL,
                                        pg_sql, 8192u,
                                        &pcount, err, sizeof(err));
+    free(target_layout);
     if (trc < 0) {
         free(pg_sql);
         rt_sql_set_status(sql, -104, "42601", 0, err);
@@ -4152,13 +4157,15 @@ static int rt_sql_try_pg_pushdown(IbmiRpgSql *sql, const char *sql_text,
 
     perr[0] = '\0';
     {
-        IbmiStoreLayout ft_layout;
-        const IbmiStoreLayout *dml_layout = rt_sql_load_final_table_layout(
-            sql, sql_text, default_schema, qtemp_schema, &ft_layout);
+        IbmiStoreLayout *ft_layout = (IbmiStoreLayout *)calloc(1u, sizeof(*ft_layout));
+        const IbmiStoreLayout *dml_layout = ft_layout
+            ? rt_sql_load_final_table_layout(sql, sql_text, default_schema, qtemp_schema, ft_layout)
+            : NULL;
         trc = ibmi_pg_translate_select_sql_dml(sql_text, default_schema,
                                                qtemp_schema, dml_layout,
                                                pg_sql, pg_cap,
                                                &n_expected, perr, sizeof(perr));
+        free(ft_layout);
     }
     if (trc < 0) {
         free(pg_sql);
@@ -5021,12 +5028,14 @@ static int rt_sql_try_pg_open_cursor(IbmiRpgSql *sql, IbmiRpgSqlCursor *c,
     }
     err[0] = '\0';
     {
-        IbmiStoreLayout ft_layout;
-        const IbmiStoreLayout *dml_layout = rt_sql_load_final_table_layout(
-            sql, sql_text, schema, qtemp_schema, &ft_layout);
+        IbmiStoreLayout *ft_layout = (IbmiStoreLayout *)calloc(1u, sizeof(*ft_layout));
+        const IbmiStoreLayout *dml_layout = ft_layout
+            ? rt_sql_load_final_table_layout(sql, sql_text, schema, qtemp_schema, ft_layout)
+            : NULL;
         trc = ibmi_pg_translate_select_sql_dml(sql_text, schema, qtemp_schema,
                                                dml_layout, pg_sql, 8192u,
                                                &pcount, err, sizeof(err));
+        free(ft_layout);
     }
     if (trc != 0) {
         free(pg_sql);

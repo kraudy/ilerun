@@ -70,6 +70,7 @@ typedef struct {
     const char *services[32];
     size_t n_services;
     int print_opens;
+    int print_pep_args;
     int bench;
     int no_recording;
     int auto_services;
@@ -1858,6 +1859,7 @@ static int parse_cli_options(int argc, char **argv, Options *options)
         {"--pep-arg", NULL, NULL, 0},
         {"--audit-opens", NULL, &options->print_opens, 0},
         {"--print-opens", NULL, &options->print_opens, 0},
+        {"--print-pep-args", NULL, &options->print_pep_args, 0},
         {"--bench", NULL, &options->bench, 0},
         {"--no-recording", NULL, &options->no_recording, 0},
         {"--dspf-headless", NULL, &options->dspf_headless, 0},
@@ -1888,34 +1890,109 @@ static int has_service_name(const Options *options, const char *name)
     return 0;
 }
 
-static int parse_pep_arg_hex(const char *hex, uint8_t *out, size_t *out_len)
+#define PPC_PEP_ARG_MAX_BYTES 65536u
+
+static int parse_pep_arg_spec(const char *spec, uint8_t **out_buf, size_t *out_len)
 {
-    size_t hlen;
-    size_t i;
+    size_t slen, i;
+    uint8_t *buf = NULL;
+
+    *out_buf = NULL;
     *out_len = 0;
-    if (hex == NULL) {
+    if (spec == NULL) {
         return 0;
     }
-    hlen = strlen(hex);
-    if (hlen == 0 || (hlen & 1u) != 0 || hlen > 256) {
-        fprintf(stderr, "ppcrun: --pep-arg must be 2..256 hex digits\n");
+    if (spec[0] == '@' && spec[1] != '\0') {
+        FILE *f = fopen(spec + 1, "rb");
+        long end;
+        size_t flen;
+        if (f == NULL) {
+            fprintf(stderr, "ppcrun: --pep-arg cannot open file '%s'\n", spec + 1);
+            return -1;
+        }
+        if (fseek(f, 0, SEEK_END) != 0 || (end = ftell(f)) <= 0
+                || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            fprintf(stderr, "ppcrun: --pep-arg file '%s' is empty or unreadable\n", spec + 1);
+            return -1;
+        }
+        flen = (size_t)end;
+        if (flen > PPC_PEP_ARG_MAX_BYTES) {
+            fclose(f);
+            fprintf(stderr, "ppcrun: --pep-arg file '%s' exceeds %u bytes\n",
+                    spec + 1, PPC_PEP_ARG_MAX_BYTES);
+            return -1;
+        }
+        buf = malloc(flen);
+        if (buf == NULL || fread(buf, 1, flen, f) != flen) {
+            free(buf);
+            fclose(f);
+            fprintf(stderr, "ppcrun: --pep-arg failed reading '%s'\n", spec + 1);
+            return -1;
+        }
+        fclose(f);
+        *out_buf = buf;
+        *out_len = flen;
+        return 0;
+    }
+    if (toupper((unsigned char)spec[0]) == 'S'
+            && toupper((unsigned char)spec[1]) == 'T'
+            && toupper((unsigned char)spec[2]) == 'R'
+            && spec[3] == ':') {
+        const char *txt = spec + 4;
+        slen = strlen(txt);
+        if (slen == 0 || slen > PPC_PEP_ARG_MAX_BYTES) {
+            fprintf(stderr, "ppcrun: --pep-arg str: must be 1..%u bytes\n",
+                    PPC_PEP_ARG_MAX_BYTES);
+            return -1;
+        }
+        buf = malloc(slen);
+        if (buf == NULL) {
+            fprintf(stderr, "ppcrun: out of memory for --pep-arg\n");
+            return -1;
+        }
+        memcpy(buf, txt, slen);
+        *out_buf = buf;
+        *out_len = slen;
+        return 0;
+    }
+    slen = strlen(spec);
+    if (slen == 0 || (slen & 1u) != 0 || slen > PPC_PEP_ARG_MAX_BYTES * 2u) {
+        fprintf(stderr, "ppcrun: --pep-arg must be 2..%u hex digits, str:TEXT, or @FILE\n",
+                PPC_PEP_ARG_MAX_BYTES * 2u);
         return -1;
     }
-    for (i = 0; i < hlen; i += 2) {
+    buf = malloc(slen / 2u);
+    if (buf == NULL) {
+        fprintf(stderr, "ppcrun: out of memory for --pep-arg\n");
+        return -1;
+    }
+    for (i = 0; i < slen; i += 2) {
         unsigned int byte_val = 0;
-        char hi = hex[i];
-        char lo = hex[i + 1];
+        char hi = spec[i];
+        char lo = spec[i + 1];
         int ok_hi = (hi >= '0' && hi <= '9') || (hi >= 'a' && hi <= 'f')
                  || (hi >= 'A' && hi <= 'F');
         int ok_lo = (lo >= '0' && lo <= '9') || (lo >= 'a' && lo <= 'f')
                  || (lo >= 'A' && lo <= 'F');
-        if (!ok_hi || !ok_lo || sscanf(hex + i, "%2x", &byte_val) != 1) {
+        if (!ok_hi || !ok_lo || sscanf(spec + i, "%2x", &byte_val) != 1) {
+            free(buf);
             fprintf(stderr, "ppcrun: invalid --pep-arg hex\n");
             return -1;
         }
-        out[(*out_len)++] = (uint8_t)byte_val;
+        buf[(*out_len)++] = (uint8_t)byte_val;
     }
+    *out_buf = buf;
     return 0;
+}
+
+static void free_pep_arg_bufs(uint8_t **bufs, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        free(bufs[i]);
+        bufs[i] = NULL;
+    }
 }
 
 static int read_child_args_file(const char *path, const char *argv0,
@@ -2843,10 +2920,11 @@ static int run_options_exec_inner(const Options *options,
     int cl_job_loaded = 0;
     int use_cl_job = 0;
     char error[1024];
-    uint8_t pep_arg_buf[16][128];
+    uint8_t *pep_arg_bufs[16];
     const uint8_t *pep_arg_ptrs[16];
     size_t pep_arg_lens[16];
     size_t n_pep_args = 0;
+    memset(pep_arg_bufs, 0, sizeof(pep_arg_bufs));
     int stop;
     double load_started;
     double load_elapsed;
@@ -2911,6 +2989,12 @@ static int run_options_exec_inner(const Options *options,
     if (pgm_mode) {
         fixture = NULL;
     } else if (obj_mode) {
+        if (options->obj != NULL && options->setup == NULL
+                && options->setup_sha256 == NULL && options->recording == NULL
+                && active_libl != NULL && active_libl->count > 0) {
+            eff_no_recording = 1;
+            eff_auto_services = 1;
+        }
         int direct_obj = options->obj != NULL && options->setup == NULL
                 && options->setup_sha256 == NULL && options->recording == NULL
                 && eff_no_recording;
@@ -2931,12 +3015,13 @@ static int run_options_exec_inner(const Options *options,
                                            : "../reference/ADDART";
     }
     for (n_pep_args = 0; n_pep_args < options->n_pep_args; n_pep_args++) {
-        if (parse_pep_arg_hex(options->pep_args_hex[n_pep_args],
-                              pep_arg_buf[n_pep_args],
-                              &pep_arg_lens[n_pep_args]) != 0) {
+        if (parse_pep_arg_spec(options->pep_args_hex[n_pep_args],
+                               &pep_arg_bufs[n_pep_args],
+                               &pep_arg_lens[n_pep_args]) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             return 2;
         }
-        pep_arg_ptrs[n_pep_args] = pep_arg_buf[n_pep_args];
+        pep_arg_ptrs[n_pep_args] = pep_arg_bufs[n_pep_args];
     }
 
     memset(&machine, 0, sizeof(machine));
@@ -2944,6 +3029,7 @@ static int run_options_exec_inner(const Options *options,
     load_started = now_seconds();
     if (pgm_mode || (obj_mode && (options->n_srvpgms != 0
                                   || options->recording == NULL
+                                  || n_pep_args != 0
                                   || (active_libl != NULL
                                       && active_libl->count > 0)))) {
         PpcObjPrepareSpec spec;
@@ -2965,6 +3051,7 @@ static int run_options_exec_inner(const Options *options,
         spec.pgm_lib = pgm_mode ? pgm_lib : NULL;
         if (ppc_obj_prepare_spec(&spec, &machine, &stats,
                                  error, sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             if (stop_out != NULL) {
                 snprintf(stop_out, stop_size, "%s", error);
             } else {
@@ -2977,6 +3064,7 @@ static int run_options_exec_inner(const Options *options,
     } else if (options->n_srvpgms != 0
                || (n_pep_args != 0 && options->cl_job_path == NULL)) {
         if (options->n_srvpgms == 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             fprintf(stderr, "ppcrun: --pep-arg requires --srvpgm or "
                     "multi-image mode\n");
             return 2;
@@ -2989,6 +3077,7 @@ static int run_options_exec_inner(const Options *options,
                                        n_pep_args, eff_no_recording,
                                        &machine, &stats,
                                        error, sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             if (stop_out != NULL) {
                 snprintf(stop_out, stop_size, "%s", error);
             } else {
@@ -3002,6 +3091,7 @@ static int run_options_exec_inner(const Options *options,
         if (ppc_obj_prepare(options->obj, options->setup,
                             options->setup_sha256, options->recording, entry,
                             &machine, &stats, error, sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             if (stop_out != NULL) {
                 snprintf(stop_out, stop_size, "%s", error);
             } else {
@@ -3014,6 +3104,7 @@ static int run_options_exec_inner(const Options *options,
     } else {
         if (ppc_fixture_load(fixture, entry, &machine, &schema_minor, error,
                              sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             if (stop_out != NULL) {
                 snprintf(stop_out, stop_size, "%s", error);
             } else {
@@ -3025,6 +3116,7 @@ static int run_options_exec_inner(const Options *options,
         machine.no_recording = eff_no_recording;
         if (ppc_ile_init_apply_fixture(&machine, fixture, error,
                                        sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             if (stop_out != NULL) {
                 snprintf(stop_out, stop_size, "%s", error);
             } else {
@@ -3064,12 +3156,14 @@ static int run_options_exec_inner(const Options *options,
                 || ppc_machine_set_pep_arg(&machine, pep_arg_ptrs[0],
                                            pep_arg_lens[0], error,
                                            sizeof(error)) != 0) {
+            free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
             fprintf(stderr, "FAIL: %s\n",
                     error[0] ? error : "cl-job accepts one 1..8-byte --pep-arg");
             ppc_machine_free(&machine);
             return 1;
         }
     }
+    free_pep_arg_bufs(pep_arg_bufs, n_pep_args);
     if (options->job_user != NULL) {
         if (strlen(options->job_user) >= sizeof(machine.job_user)) {
             fprintf(stderr, "ppcrun: --job-user is too long\n");
@@ -3607,6 +3701,21 @@ static int run_options_exec_inner(const Options *options,
                 machine.program_name, machine.program_kind, entry,
                 (unsigned long long)machine.steps,
                 (unsigned long long)machine.pc, machine.halt_reason);
+        if (options->print_pep_args && stats.n_pep_args > 0u) {
+            size_t pi;
+            for (pi = 0; pi < stats.n_pep_args; pi++) {
+                uint64_t pa = stats.pep_arg_addrs[pi];
+                size_t pl = stats.pep_arg_lens[pi];
+                size_t bi;
+                fprintf(sum_out, "pep_arg[%zu]=", pi);
+                if (pa <= machine.mem_size && pl <= machine.mem_size - pa) {
+                    for (bi = 0; bi < pl; bi++) {
+                        fprintf(sum_out, "%02x", (unsigned)machine.mem[pa + bi]);
+                    }
+                }
+                fputc('\n', sum_out);
+            }
+        }
     }
     if (options->dspf_headless) {
         (void)ibmi_term_emit_exit_json(STDOUT_FILENO, machine.program_name,

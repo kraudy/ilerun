@@ -665,7 +665,8 @@ static int parse_fd_layout(const uint8_t *fd, size_t fd_len,
         return -1;
     }
     flags = fd[0x40];
-    if ((flags & 0xDDu) != 0xC0u || fd[0x1d] != 0x9Cu || fd[0x1f] != 0x40u) {
+    if ((flags & 0xDDu) != 0xC0u || fd[0x1d] != 0x9Cu
+            || (fd[0x1f] != 0x40u && fd[0x1f] != 0x10u)) {
         seterr(err, errlen, "db file %s: unrecognized descriptor header "
                "(flags=0x%02x sig=%02x%02x%02x%02x)",
                obj_name, (unsigned)flags, (unsigned)fd[0x1c], (unsigned)fd[0x1d],
@@ -1061,7 +1062,7 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
     const uint8_t *ds = NULL;
     size_t ds_len = 0;
     uint32_t alloc_slots, hw_rrn, del_count, slot_stride, int_row_len;
-    DsFieldInfo ds_fields[IBMI_STORE_MAX_FIELDS];
+    DsFieldInfo *ds_fields = NULL;
     uint16_t ds_nfld;
     int has_varlen = 0, has_nullable = 0;
     size_t data_end, del_seen = 0;
@@ -1108,7 +1109,7 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
                upper, alloc_slots, hw_rrn, del_count, slot_stride, int_row_len);
         return -1;
     }
-    if (be32(ds + 0x2000u) != 0x00030008u
+    if ((be32(ds + 0x2000u) & 0xFFFF0000u) != 0x00030000u
             || be32(ds + 0x2018u) != slot_stride) {
         seterr(err, errlen, "dataspace %s: unexpected data page header "
                "(sig=0x%08x stride=0x%x)",
@@ -1123,7 +1124,12 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
                upper, (unsigned)ds_nfld, layout->field_count);
         return -1;
     }
-    memset(ds_fields, 0, sizeof(ds_fields));
+    ds_fields = (DsFieldInfo *)calloc(layout->field_count ? layout->field_count : 1u,
+                                      sizeof(*ds_fields));
+    if (ds_fields == NULL) {
+        seterr(err, errlen, "dataspace %s: out of memory", upper);
+        return -1;
+    }
     for (i = 0; i < layout->field_count; i++) {
         const uint8_t *fe = ds + 0x1420u + i * 0x20u;
         uint16_t mi_type = be16(fe);
@@ -1143,7 +1149,7 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
                     || 2u + (uint32_t)alloc_inl > slot_stride - ioff) {
                 seterr(err, errlen, "dataspace %s: varchar field %zu span out of range",
                        upper, i);
-                return -1;
+                goto fail;
             }
             ds_fields[i].aux_idx = aux_idx;
             ds_fields[i].alloc_inline = alloc_inl;
@@ -1153,64 +1159,60 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
             if (tspec == NULL || tspec->dds_type != layout->fields[i].type) {
                 seterr(err, errlen, "dataspace %s: field %zu type 0x%04x != FDT '%c'",
                        upper, i, (unsigned)mi_type, (char)layout->fields[i].type);
-                return -1;
+                goto fail;
             }
             ilen = tspec->internal_len != 0u ? tspec->internal_len
                                              : layout->fields[i].length;
             if (ioff < 1u || ioff > slot_stride || ilen > slot_stride - ioff) {
                 seterr(err, errlen, "dataspace %s: field %zu internal span out of range",
                        upper, i);
-                return -1;
+                goto fail;
             }
         }
     }
     if (!has_varlen && !has_nullable && slot_stride != int_row_len + 1u) {
         seterr(err, errlen, "dataspace %s: fixed-row stride %u != rlen %u + 1",
                upper, slot_stride, int_row_len);
-        return -1;
+        goto fail;
     }
     /* Determine contiguous fixed-slot data extent (stop at aux/free pages). */
     data_end = 0x3000u < ds_len ? 0x3000u : ds_len;
-    while (data_end + 4u <= ds_len && be32(ds + data_end) == 0x00030008u) {
+    while (data_end + 4u <= ds_len
+            && (be32(ds + data_end) & 0xFFFF0000u) == 0x00030000u) {
         data_end = (data_end + 0x1000u <= ds_len) ? data_end + 0x1000u : ds_len;
     }
     if ((uint64_t)(hw_rrn + 1u) > (uint64_t)(data_end - 0x2020u) / slot_stride) {
         seterr(err, errlen, "dataspace %s: %u rows exceed single-extent page "
                "(multi-extent dataspaces not yet measured)", upper, hw_rrn);
-        return -1;
+        goto fail;
     }
 
     /* Decode slot[0] pre-built default record template. */
     if (ds[0x2020u] != 0x80u) {
         seterr(err, errlen, "dataspace %s: unexpected template flag 0x%02x",
                upper, (unsigned)ds[0x2020u]);
-        return -1;
+        goto fail;
     }
     default_row = malloc(layout->record_length);
     if (default_row == NULL) {
         seterr(err, errlen, "dataspace %s: out of memory", upper);
-        return -1;
+        goto fail;
     }
     if (decode_dataspace_slot(ds, ds_len, ds + 0x2020u, slot_stride, layout,
                               ds_fields, default_row, err, errlen) != 0) {
-        free(default_row);
-        return -1;
+        goto fail;
     }
 
     if (hw_rrn > 0u) {
         if ((size_t)hw_rrn > SIZE_MAX / layout->record_length) {
-            free(default_row);
             seterr(err, errlen, "dataspace %s: row buffer overflow", upper);
-            return -1;
+            goto fail;
         }
         records = malloc((size_t)hw_rrn * layout->record_length);
         deleted = calloc(hw_rrn, 1u);
         if (records == NULL || deleted == NULL) {
-            free(default_row);
-            free(records);
-            free(deleted);
             seterr(err, errlen, "dataspace %s: out of memory", upper);
-            return -1;
+            goto fail;
         }
         for (i = 0; i < hw_rrn; i++) {
             const uint8_t *slot = ds + 0x2020u + (i + 1u) * (size_t)slot_stride;
@@ -1225,30 +1227,22 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
                 deleted[i] = 0u;
                 if (decode_dataspace_slot(ds, ds_len, slot, slot_stride, layout,
                                           ds_fields, dst, err, errlen) != 0) {
-                    free(default_row);
-                    free(records);
-                    free(deleted);
-                    return -1;
+                    goto fail;
                 }
             } else {
-                free(default_row);
-                free(records);
-                free(deleted);
                 seterr(err, errlen, "dataspace %s: slot %zu has unexpected flag 0x%02x",
                        upper, i + 1u, (unsigned)flag);
-                return -1;
+                goto fail;
             }
         }
     }
     if (del_seen != del_count) {
-        free(default_row);
-        free(records);
-        free(deleted);
         seterr(err, errlen, "dataspace %s: deleted flag count %zu != header %u",
                upper, del_seen, del_count);
-        return -1;
+        goto fail;
     }
 
+    free(ds_fields);
     free(out->default_row);
     free(out->records);
     free(out->deleted);
@@ -1260,6 +1254,13 @@ int ibmi_savf_parse_dataspace_rows(const IbmiSavf *savf, const char *pf_name,
     out->record_count = hw_rrn;
     out->active_count = (size_t)(hw_rrn - del_count);
     return 0;
+
+fail:
+    free(ds_fields);
+    free(default_row);
+    free(records);
+    free(deleted);
+    return -1;
 }
 
 int ibmi_savf_parse_db_file(const IbmiSavf *savf, const char *file_name,
@@ -1350,13 +1351,17 @@ int ibmi_savf_list_dependent_lfs(const IbmiSavf *savf, const char *pf_name,
     upper_copy(pf_name, upper_pf, sizeof(upper_pf));
     {
         size_t qidx = 0;
+        IbmiStoreLayout *layout = (IbmiStoreLayout *)calloc(1u, sizeof(*layout));
+        if (layout == NULL) {
+            seterr(err, errlen, "db file: out of memory");
+            return -1;
+        }
         while ((qrc = find_next_qsr_space(savf, &qidx, &qsr, &qlen,
                                           &nobj)) == 0) {
             for (i = 0; i < nobj; i++) {
                 size_t eoff = 0x2070u + (size_t)i * 0x97u;
                 char entry_name[32];
                 uint32_t d0, d1;
-                IbmiStoreLayout layout;
                 char lerr[128];
                 if (be16(qsr + eoff + 0x1Eu) != 0x1901u) continue;
                 if (decode_ebcdic_ident(qsr + eoff, 30u, entry_name,
@@ -1375,19 +1380,20 @@ int ibmi_savf_list_dependent_lfs(const IbmiSavf *savf, const char *pf_name,
                 }
                 lerr[0] = '\0';
                 if (parse_fd_layout(qsr + 0x2000u + d0, (size_t)(d1 - d0),
-                                    entry_name, &layout, NULL, 0,
+                                    entry_name, layout, NULL, 0,
                                     lerr, sizeof(lerr)) != 0) {
                     continue;
                 }
-                if (layout.logical
-                        && strcmp(layout.physical_file, upper_pf) == 0) {
+                if (layout->logical
+                        && strcmp(layout->physical_file, upper_pf) == 0) {
                     if (count < max_out) {
-                        out[count] = layout;
+                        out[count] = *layout;
                     }
                     count++;
                 }
             }
         }
+        free(layout);
         if (qrc < 0) {
             return -1;
         }

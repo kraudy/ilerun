@@ -4,6 +4,10 @@
  * lexer and PF/LF reference resolver, then publishes the record-format table
  * below.  The workstation in src/ibmi_dsp.c is a small 5250 model with one
  * 24x80 screen buffer and one subfile array per SFL record format.
+ *
+ * Linking note: libibmi.a is a self-contained superset of libibmidsp.a.
+ * Link either libibmi.a alone or libibmidsp.a standalone — do not combine
+ * both under -Wl,--whole-archive.
  */
 #ifndef IBMI_DSP_H
 #define IBMI_DSP_H

@@ -1908,10 +1908,12 @@ const char *ibmi_store_status_name(IbmiStoreStatus status)
     }
 }
 
-static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
-                           const char *provenance, char *err, size_t err_size)
+static int create_unlocked_buf(const IbmiStoreLayout *input,
+                               IbmiStoreLayout *layout_p,
+                               IbmiStoreLayout *old_layout_p,
+                               const char *directory,
+                               const char *provenance, char *err, size_t err_size)
 {
-    IbmiStoreLayout layout;
     StoreIndex index;
     StoreManifestInfo manifest_info = {0};
     char path[PATH_MAX];
@@ -1920,17 +1922,17 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
     if (!input || !directory || strlen(directory) >= sizeof(path)) {
         errorf(err, err_size, "invalid create arguments"); return -1;
     }
-    layout = *input;
+    *layout_p = *input;
     if (!provenance) provenance = STORE_PROVENANCE;
     if (strcmp(provenance, STORE_PROVENANCE)
             && strcmp(provenance, STORE_PROVENANCE_FIELDS)
             && strcmp(provenance, STORE_PROVENANCE_LAYOUT)) {
         errorf(err, err_size, "unsupported layout provenance"); return -1;
     }
-    if (copy_text(layout.provenance, sizeof(layout.provenance), provenance)) {
+    if (copy_text(layout_p->provenance, sizeof(layout_p->provenance), provenance)) {
         errorf(err, err_size, "layout provenance is too long"); return -1;
     }
-    if (layout_validate(&layout, err, err_size)) return -1;
+    if (layout_validate(layout_p, err, err_size)) return -1;
     {
         char parent[PATH_MAX], base[NAME_MAX + 1];
         if (split_store_path(directory, parent, sizeof(parent), base,
@@ -1939,20 +1941,20 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
             errorf(err, err_size, "store path too long"); return -1;
         }
     }
-    if (layout.logical && layout.is_join) {
+    if (layout_p->logical && layout_p->is_join) {
         uint8_t *jrecs = NULL, *jdel = NULL;
         uint64_t jcnt = 0u;
-        if (materialize_join_records(&layout, path, &jrecs, &jdel, &jcnt,
+        if (materialize_join_records(layout_p, path, &jrecs, &jdel, &jcnt,
                                      err, err_size) != 0) {
             return -1;
         }
-        if (build_index(&layout, jrecs, jdel, jcnt, &index, err, err_size)
-                || unique_violation(&layout, &index, index.count)) {
+        if (build_index(layout_p, jrecs, jdel, jcnt, &index, err, err_size)
+                || unique_violation(layout_p, &index, index.count)) {
             free(jrecs); free(jdel); index_free(&index);
             errorf(err, err_size, "join logical file records violate its access path");
             return -1;
         }
-        if (publish_snapshot(path, &layout, &manifest_info,
+        if (publish_snapshot(path, layout_p, &manifest_info,
                              jrecs, jdel, jcnt, 0u, &index, 1, NULL,
                              err, err_size)) {
             free(jrecs); free(jdel); index_free(&index);
@@ -1961,26 +1963,26 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
         free(jrecs); free(jdel); index_free(&index);
         return 0;
     }
-    if (layout.logical) {
+    if (layout_p->logical) {
         char physical_path[PATH_MAX], dependent_path[PATH_MAX];
         int pending = 0;
         struct stat existing;
-        if (sibling_path(path, layout.physical_file, physical_path,
+        if (sibling_path(path, layout_p->physical_file, physical_path,
                          sizeof(physical_path), err, err_size) != 0) return -1;
         status = ibmi_store_open(physical_path, IBMI_STORE_UPDATE, &physical,
                                  err, err_size);
         if (status != IBMI_STORE_OK || physical->layout.logical
-                || !logical_fields_compatible(&physical->layout, &layout, NULL)) {
+                || !logical_fields_compatible(&physical->layout, layout_p, NULL)) {
             if (physical) ibmi_store_close(physical);
             errorf(err, err_size,
                    "logical file physical store is missing or incompatible (%s, status=%s)",
-                   layout.physical_file, ibmi_store_status_name(status));
+                   layout_p->physical_file, ibmi_store_status_name(status));
             return -1;
         }
-        if (build_index_from_pf(&layout, &physical->layout, physical->records,
+        if (build_index_from_pf(layout_p, &physical->layout, physical->records,
                                 physical->deleted, physical->record_count,
                                 &index, err, err_size)
-                || unique_violation(&layout, &index, index.count)) {
+                || unique_violation(layout_p, &index, index.count)) {
             if (physical) ibmi_store_close(physical);
             index_free(&index);
             errorf(err, err_size, "logical file records violate its access path");
@@ -2006,9 +2008,9 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
            requested. Native APBOF names the file that was actually opened, so
            a store reached under that name but carrying a different manifest
            name can keep the fields claim but not the access-path claim. */
-        if (strcmp(layout.physical_file, physical->layout.name)
-                && !strcmp(layout.provenance, STORE_PROVENANCE_LAYOUT)) {
-            if (copy_text(layout.provenance, sizeof(layout.provenance),
+        if (strcmp(layout_p->physical_file, physical->layout.name)
+                && !strcmp(layout_p->provenance, STORE_PROVENANCE_LAYOUT)) {
+            if (copy_text(layout_p->provenance, sizeof(layout_p->provenance),
                           STORE_PROVENANCE_FIELDS)) {
                 index_free(&index);
                 ibmi_store_close(physical);
@@ -2016,20 +2018,20 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
                 return -1;
             }
         }
-        strcpy(layout.physical_file, physical->layout.name);
+        strcpy(layout_p->physical_file, physical->layout.name);
         if (lstat(path, &existing) == 0) {
-            IbmiStoreLayout old_layout;
             StoreManifestInfo old_info = {0};
             uint64_t old_count;
             char records_sha[65], index_name[256], index_sha[65], deleted_sha[65];
             char old_physical_path[PATH_MAX], old_manifest[PATH_MAX];
+            memset(old_layout_p, 0, sizeof(*old_layout_p));
             if (!S_ISLNK(existing.st_mode)
                     || snprintf(old_manifest, sizeof(old_manifest), "%s/manifest.json",
                                  path) >= (int)sizeof(old_manifest)
-                    || manifest_parse(old_manifest, &old_layout, &old_count,
+                    || manifest_parse(old_manifest, old_layout_p, &old_count,
                           records_sha, index_name, index_sha, deleted_sha,
                           &old_info, err, err_size)
-                    || !same_layout(&old_layout, &layout)
+                    || !same_layout(old_layout_p, layout_p)
                     || sibling_relative_path(path, physical_path,
                           old_physical_path, sizeof(old_physical_path),
                           err, err_size)
@@ -2049,7 +2051,7 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
                                       sizeof(dependent_path), err, err_size)) {
                 index_free(&index); ibmi_store_close(physical); return -1;
             }
-            if (manifest_has_dependent(&physical->manifest_info, layout.name,
+            if (manifest_has_dependent(&physical->manifest_info, layout_p->name,
                                        dependent_path)) {
                 index_free(&index); ibmi_store_close(physical);
                 errorf(err, err_size, "store already exists: %s", path);
@@ -2061,7 +2063,7 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
             errorf(err, err_size, "cannot inspect existing logical store");
             return -1;
         }
-        if (publish_snapshot(path, &layout, &manifest_info,
+        if (publish_snapshot(path, layout_p, &manifest_info,
                              physical->records, physical->deleted,
                              physical->record_count, physical->layout.record_length,
                              &index, !pending, physical_path,
@@ -2074,7 +2076,7 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
         index_free(&index);
         if (sibling_relative_path(physical_path, path, dependent_path,
                                   sizeof(dependent_path), err, err_size)
-                || manifest_add_dependent(&physical->manifest_info, layout.name,
+                || manifest_add_dependent(&physical->manifest_info, layout_p->name,
                                           dependent_path)) {
             remove_created_store(path);
             manifest_info_free(&manifest_info);
@@ -2096,13 +2098,31 @@ static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
         ibmi_store_close(physical);
         return 0;
     }
-    if (build_index(&layout, NULL, NULL, 0, &index, err, err_size)) return -1;
-    if (publish_snapshot(path, &layout, &manifest_info, NULL, NULL, 0, 0u, &index, 1, NULL,
+    if (build_index(layout_p, NULL, NULL, 0, &index, err, err_size)) return -1;
+    if (publish_snapshot(path, layout_p, &manifest_info, NULL, NULL, 0, 0u, &index, 1, NULL,
                          err, err_size)) {
         index_free(&index); return -1;
     }
     index_free(&index);
     return 0;
+}
+
+static int create_unlocked(const IbmiStoreLayout *input, const char *directory,
+                           const char *provenance, char *err, size_t err_size)
+{
+    IbmiStoreLayout *layout_p = (IbmiStoreLayout *)calloc(1u, sizeof(*layout_p));
+    IbmiStoreLayout *old_layout_p = (IbmiStoreLayout *)calloc(1u, sizeof(*old_layout_p));
+    int rc;
+    if (layout_p == NULL || old_layout_p == NULL) {
+        free(layout_p);
+        free(old_layout_p);
+        errorf(err, err_size, "out of memory");
+        return -1;
+    }
+    rc = create_unlocked_buf(input, layout_p, old_layout_p, directory, provenance, err, err_size);
+    free(layout_p);
+    free(old_layout_p);
+    return rc;
 }
 
 int ibmi_store_create_with_provenance(const IbmiStoreLayout *layout,
@@ -2912,7 +2932,7 @@ static int dependent_unique_violation(const char *physical_path,
         char records_path[PATH_MAX], deleted_path[PATH_MAX], index_path[PATH_MAX];
         char rsha[65], iname[256], isha[65], dsha[65], actual[65], expected_index[256];
         char err[256];
-        IbmiStoreLayout logical;
+        IbmiStoreLayout *logical = (IbmiStoreLayout *)calloc(1u, sizeof(*logical));
         StoreManifestInfo logical_info;
         uint8_t *bytes = NULL;
         size_t bytes_size = 0;
@@ -2923,6 +2943,7 @@ static int dependent_unique_violation(const char *physical_path,
         memset(&logical_info, 0, sizeof(logical_info));
         memset(&current_index, 0, sizeof(current_index));
         memset(&candidate_index, 0, sizeof(candidate_index));
+        if (logical == NULL) goto dependent_done;
         if (resolve_sibling_path(physical_path, dependent->path, logical_path,
                                  sizeof(logical_path), err, sizeof(err))) goto dependent_done;
         if (snprintf(manifest, sizeof(manifest), "%s/manifest.json", logical_path)
@@ -2930,11 +2951,11 @@ static int dependent_unique_violation(const char *physical_path,
             errorf(err, sizeof(err), "dependent manifest path is too long");
             goto dependent_done;
         }
-        if (manifest_parse(manifest, &logical, &logical_count, rsha, iname,
+        if (manifest_parse(manifest, logical, &logical_count, rsha, iname,
                            isha, dsha, &logical_info, err, sizeof(err)))
             goto dependent_done;
-        if (!logical.logical || strcmp(logical.name, dependent->name)
-                || strcmp(logical.physical_file, physical_layout->name)
+        if (!logical->logical || strcmp(logical->name, dependent->name)
+                || strcmp(logical->physical_file, physical_layout->name)
                 || strcmp(logical_info.physical_name, physical_layout->name)
                 || strcmp(logical_info.physical_format, physical_layout->format)
                 || strcmp(logical_info.physical_dds_sha256,
@@ -2943,7 +2964,7 @@ static int dependent_unique_violation(const char *physical_path,
                                          expected_path, sizeof(expected_path),
                                          err, sizeof(err))
                 || strcmp(expected_path, logical_info.physical_path)
-                || !logical_fields_compatible(physical_layout, &logical, NULL)) {
+                || !logical_fields_compatible(physical_layout, logical, NULL)) {
             errorf(err, sizeof(err), "dependent logical file names a different PF");
             goto dependent_done;
         }
@@ -2980,7 +3001,7 @@ static int dependent_unique_violation(const char *physical_path,
             goto dependent_done;
         }
         free(bytes); bytes = NULL;
-        if (make_index_name(&logical, expected_index, sizeof(expected_index))
+        if (make_index_name(logical, expected_index, sizeof(expected_index))
                 || strcmp(expected_index, iname)) {
             errorf(err, sizeof(err), "dependent access path name mismatch");
             goto dependent_done;
@@ -3000,23 +3021,24 @@ static int dependent_unique_violation(const char *physical_path,
             }
             free(bytes); bytes = NULL;
         }
-        if (build_index_from_pf(&logical, physical_layout, current_records, current_deleted, current_count,
+        if (build_index_from_pf(logical, physical_layout, current_records, current_deleted, current_count,
                                 &current_index, err, sizeof(err))
-                || (logical.unique
-                    && unique_violation(&logical, &current_index,
+                || (logical->unique
+                    && unique_violation(logical, &current_index,
                                         current_index.count))) {
             errorf(err, sizeof(err), "dependent access path is invalid");
             goto dependent_done;
         }
-        if (build_index_from_pf(&logical, physical_layout, records, deleted, count,
+        if (build_index_from_pf(logical, physical_layout, records, deleted, count,
                                 &candidate_index, err, sizeof(err))) {
             errorf(err, sizeof(err), "cannot build dependent access path");
             goto dependent_done;
         }
-        if (logical.unique && unique_violation(&logical, &candidate_index,
+        if (logical->unique && unique_violation(logical, &candidate_index,
                                               candidate_index.count)) duplicate = 1;
         result = 0;
 dependent_done:
+        free(logical);
         free(bytes);
         index_free(&current_index);
         index_free(&candidate_index);

@@ -6390,20 +6390,21 @@ static int pg_upsert_meta(IbmiPgClient *client, const char *norm_schema,
     PGresult *res;
     int st;
 
-    layout_json = malloc(32768u);
+    size_t json_cap = 32768u + layout->field_count * 256u;
+    layout_json = malloc(json_cap);
     if (layout_json == NULL) {
         seterr(err, err_size, "pg: out of memory serializing layout JSON");
         return -1;
     }
-    if (ibmi_pg_layout_to_json(layout, layout_json, 32700u) != 0) {
+    if (ibmi_pg_layout_to_json(layout, layout_json, json_cap - 64u) != 0) {
         free(layout_json);
-        seterr(err, err_size, "pg: layout JSON exceeds 32 KiB limit");
+        seterr(err, err_size, "pg: layout JSON exceeds buffer limit");
         return -1;
     }
     if (use_ebcdic37) {
         size_t len = strlen(layout_json);
-        if (len > 1u && layout_json[len - 1u] == '}' && len + 20u < 32768u) {
-            snprintf(layout_json + len - 1u, 32768u - (len - 1u),
+        if (len > 1u && layout_json[len - 1u] == '}' && len + 20u < json_cap) {
+            snprintf(layout_json + len - 1u, json_cap - (len - 1u),
                      ",\"ebcdic37\":1}");
         }
     }
@@ -6455,13 +6456,14 @@ int ibmi_pg_create_lf(IbmiPgClient *client, const char *schema,
         (void)ibmi_pg_ensure_ebcdic37_collation(client, norm_schema,
                                                 &use_ebcdic37, NULL, 0);
     }
-    ddl = malloc(32768u);
+    size_t ddl_cap = 32768u + layout->field_count * 256u;
+    ddl = malloc(ddl_cap);
     if (ddl == NULL) {
         seterr(err, err_size, "pg: out of memory building LF DDL");
         return -1;
     }
     if (ibmi_pg_build_create_sql_ex(norm_schema, norm_lf, layout, use_ebcdic37,
-                                    ddl, 32768u) != 0) {
+                                    ddl, ddl_cap) != 0) {
         free(ddl);
         seterr(err, err_size, "pg: failed to build LF index/view DDL");
         return -1;
@@ -6486,7 +6488,8 @@ int ibmi_pg_create_table(IbmiPgClient *client, const char *schema,
     char norm_schema[IBMI_PG_MAX_IDENT];
     char norm_table[IBMI_PG_MAX_IDENT];
     char *ddl = NULL;
-    PgProjCol cols[IBMI_STORE_MAX_FIELDS];
+    PgProjCol *cols = NULL;
+    size_t ddl_cap;
     size_t nproj, i;
     int use_ebcdic37 = 0;
 
@@ -6506,19 +6509,25 @@ int ibmi_pg_create_table(IbmiPgClient *client, const char *schema,
         (void)ibmi_pg_ensure_ebcdic37_collation(client, norm_schema,
                                                 &use_ebcdic37, NULL, 0);
     }
-    ddl = malloc(32768u);
-    if (ddl == NULL) {
+    ddl_cap = 32768u + layout->field_count * 256u;
+    ddl = malloc(ddl_cap);
+    cols = (PgProjCol *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*cols));
+    if (ddl == NULL || cols == NULL) {
+        free(ddl);
+        free(cols);
         seterr(err, err_size, "pg: out of memory building CREATE TABLE DDL");
         return -1;
     }
     if (ibmi_pg_build_create_sql_ex(norm_schema, norm_table, layout, use_ebcdic37,
-                                    ddl, 32768u) != 0) {
+                                    ddl, ddl_cap) != 0) {
         free(ddl);
+        free(cols);
         seterr(err, err_size, "pg: failed to build CREATE TABLE DDL");
         return -1;
     }
     if (pg_exec_simple(client, ddl, err, err_size) != 0) {
         free(ddl);
+        free(cols);
         return -1;
     }
 
@@ -6533,31 +6542,35 @@ int ibmi_pg_create_table(IbmiPgClient *client, const char *schema,
             const char *pg_def = "''";
             pg_format_col_ddl(f, pg_type, sizeof(pg_type), &pg_def);
             if (use_ebcdic37 && pg_field_is_text_type(f->type)) {
-                if (buf_appendf(ddl, 32768u, &pos,
+                if (buf_appendf(ddl, ddl_cap, &pos,
                                 "ALTER TABLE \"%s\".\"%s\" "
                                 "ADD COLUMN IF NOT EXISTS \"%s\" %s COLLATE \"%s\".\"ebcdic37\" NOT NULL DEFAULT %s;\n",
                                 norm_schema, norm_table,
                                 cols[i].col_name, pg_type, norm_schema, pg_def) != 0) {
                     free(ddl);
-                    seterr(err, err_size, "pg: ALTER TABLE DDL exceeds 32 KiB limit");
+                    free(cols);
+                    seterr(err, err_size, "pg: ALTER TABLE DDL exceeds buffer limit");
                     return -1;
                 }
-            } else if (buf_appendf(ddl, 32768u, &pos,
+            } else if (buf_appendf(ddl, ddl_cap, &pos,
                                    "ALTER TABLE \"%s\".\"%s\" "
                                    "ADD COLUMN IF NOT EXISTS \"%s\" %s NOT NULL DEFAULT %s;\n",
                                    norm_schema, norm_table,
                                    cols[i].col_name, pg_type, pg_def) != 0) {
                 free(ddl);
-                seterr(err, err_size, "pg: ALTER TABLE DDL exceeds 32 KiB limit");
+                free(cols);
+                seterr(err, err_size, "pg: ALTER TABLE DDL exceeds buffer limit");
                 return -1;
             }
         }
         if (pg_exec_simple(client, ddl, err, err_size) != 0) {
             free(ddl);
+            free(cols);
             return -1;
         }
     }
     free(ddl);
+    free(cols);
 
     {
         int urc = pg_upsert_meta(client, norm_schema, norm_table, layout,

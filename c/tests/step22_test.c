@@ -1213,9 +1213,11 @@ static void test_fixed_format_fail_closed_and_plist(void)
             1
         },
         {
-            "fixed_result_ind_add",
-            "     D x               S              5P 0 INZ(1)\n"
-            "     C                   ADD       1             x                      10\n"
+            "fixed_result_ind_cat",
+            "     D a               S              5A   INZ('A')\n"
+            "     D b               S              5A   INZ('B')\n"
+            "     D r               S             10A\n"
+            "     C     a             CAT       b:1           r                      10\n"
             "     C                   EVAL      *INLR = *ON\n",
             1
         },

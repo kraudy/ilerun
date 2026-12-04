@@ -2674,29 +2674,34 @@ static int cmd_crtpf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     {
         char src_path[PATH_MAX];
         DdsRefList *refs;
-        IbmiStoreLayout layout;
+        IbmiStoreLayout *layout;
+        int rc_pf = 0;
 
         if (resolve_source_path(ctx, p, obj, src_path, sizeof(src_path),
                                 err, sizeof(err)) != 0) {
             return res_fail(res, "CPF7302", 30, 0, NULL, "%s", err);
         }
         refs = (DdsRefList *)calloc(1u, sizeof(*refs));
-        if (refs == NULL) {
+        layout = (IbmiStoreLayout *)calloc(1u, sizeof(*layout));
+        if (refs == NULL || layout == NULL) {
+            free(refs);
+            free(layout);
             return res_fail(res, "CPF7302", 40, 0, src_path, "out of memory");
         }
         collect_dds_refs(ctx, src_path, has_local_dir ? lib_dir : NULL, refs);
-        memset(&layout, 0, sizeof(layout));
-        if (ibmi_dds_parse(src_path, refs->ptrs, refs->count, &layout,
+        if (ibmi_dds_parse(src_path, refs->ptrs, refs->count, layout,
                            err, sizeof(err)) != 0) {
             free(refs);
+            free(layout);
             return res_fail(res, "CPD7520", 30, 0, src_path, "%s", err);
         }
         free(refs);
-        if (layout.logical) {
+        if (layout->logical) {
+            free(layout);
             return res_fail(res, "CPD7520", 30, 0, src_path,
                             "source %s defines a logical file (use CRTLF)", src_path);
         }
-        (void)copy_str(layout.name, sizeof(layout.name), obj);
+        (void)copy_str(layout->name, sizeof(layout->name), obj);
 
         if (has_local_dir) {
             char dds_fn[64];
@@ -2704,6 +2709,7 @@ static int cmd_crtpf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
                     || snprintf(dds_fn, sizeof(dds_fn), "%s.pf.dds", obj)
                        >= (int)sizeof(dds_fn)
                     || path_join2(cache_dds, sizeof(cache_dds), lib_dir, dds_fn) != 0) {
+                free(layout);
                 return res_fail(res, "CPF7302", 30, 0, src_path,
                                 "PF output path too long");
             }
@@ -2711,10 +2717,12 @@ static int cmd_crtpf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
                 if (path_exists(store_path)) {
                     (void)ibmi_store_delete_bundle(store_path, err, sizeof(err));
                 }
-                if (ibmi_store_create(&layout, store_path, err, sizeof(err)) != 0) {
+                if (ibmi_store_create(layout, store_path, err, sizeof(err)) != 0) {
+                    free(layout);
                     return res_fail(res, "CPF7302", 30, 0, src_path, "%s", err);
                 }
                 if (copy_file_atomic(src_path, cache_dds, err, sizeof(err)) != 0) {
+                    free(layout);
                     return res_fail(res, "CPF7302", 30, 0, cache_dds, "%s", err);
                 }
             }
@@ -2724,8 +2732,9 @@ static int cmd_crtpf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
             const char *schema = job_pg_schema_for_lib_create(ctx->job, lib,
                                                               err, sizeof(err));
             if (schema == NULL
-                    || ibmi_pg_create_table(ctx->job->pg, schema, obj, &layout,
+                    || ibmi_pg_create_table(ctx->job->pg, schema, obj, layout,
                                             err, sizeof(err)) != 0) {
+                free(layout);
                 return res_fail(res, "CPF7302", 30, 0, src_path,
                                 "PostgreSQL CRTPF failed: %s", err);
             }
@@ -2736,10 +2745,11 @@ static int cmd_crtpf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
         }
         snprintf(res->summary, sizeof(res->summary),
                  "File %s created in library %s (%zu field(s), rcdlen=%u, keys=%zu)",
-                 obj, resolved_lib, layout.field_count,
-                 (unsigned)layout.record_length, layout.key_count);
-        res->rc = 0;
-        return 0;
+                 obj, resolved_lib, layout->field_count,
+                 (unsigned)layout->record_length, layout->key_count);
+        free(layout);
+        res->rc = rc_pf;
+        return rc_pf;
     }
 }
 
@@ -2751,7 +2761,7 @@ static int cmd_crtlf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     char lib_dir[PATH_MAX], src_path[PATH_MAX], store_path[PATH_MAX];
     char cache_dds[PATH_MAX], dds_fn[64], err[512];
     DdsRefList *refs;
-    IbmiStoreLayout layout;
+    IbmiStoreLayout *layout;
     int has_local_dir = 0;
 
     if (file_raw == NULL
@@ -2779,38 +2789,45 @@ static int cmd_crtlf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
         return res_fail(res, "CPF7302", 30, 0, NULL, "%s", err);
     }
     refs = (DdsRefList *)calloc(1u, sizeof(*refs));
-    if (refs == NULL) {
+    layout = (IbmiStoreLayout *)calloc(1u, sizeof(*layout));
+    if (refs == NULL || layout == NULL) {
+        free(refs);
+        free(layout);
         return res_fail(res, "CPF7302", 40, 0, src_path, "out of memory");
     }
     collect_dds_refs(ctx, src_path, has_local_dir ? lib_dir : NULL, refs);
-    memset(&layout, 0, sizeof(layout));
-    if (ibmi_dds_parse(src_path, refs->ptrs, refs->count, &layout,
+    if (ibmi_dds_parse(src_path, refs->ptrs, refs->count, layout,
                        err, sizeof(err)) != 0) {
         free(refs);
+        free(layout);
         return res_fail(res, "CPD7520", 30, 0, src_path, "%s", err);
     }
     free(refs);
-    if (!layout.logical) {
+    if (!layout->logical) {
+        free(layout);
         return res_fail(res, "CPD7520", 30, 0, src_path,
                         "source %s defines a physical file (use CRTPF)", src_path);
     }
-    (void)copy_str(layout.name, sizeof(layout.name), obj);
+    (void)copy_str(layout->name, sizeof(layout->name), obj);
 
     if (has_local_dir) {
         if (path_join2(store_path, sizeof(store_path), lib_dir, obj) != 0
                 || snprintf(dds_fn, sizeof(dds_fn), "%s.lf.dds", obj)
                    >= (int)sizeof(dds_fn)
                 || path_join2(cache_dds, sizeof(cache_dds), lib_dir, dds_fn) != 0) {
+            free(layout);
             return res_fail(res, "CPF7302", 30, 0, src_path, "LF path too long");
         }
         if (!ctx->dry_run) {
             if (path_exists(store_path)) {
                 (void)ibmi_store_delete_bundle(store_path, err, sizeof(err));
             }
-            if (ibmi_store_create(&layout, store_path, err, sizeof(err)) != 0) {
+            if (ibmi_store_create(layout, store_path, err, sizeof(err)) != 0) {
+                free(layout);
                 return res_fail(res, "CPF7302", 30, 0, src_path, "%s", err);
             }
             if (copy_file_atomic(src_path, cache_dds, err, sizeof(err)) != 0) {
+                free(layout);
                 return res_fail(res, "CPF7302", 30, 0, cache_dds, "%s", err);
             }
         }
@@ -2820,8 +2837,9 @@ static int cmd_crtlf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
         const char *schema = job_pg_schema_for_lib_create(ctx->job, lib,
                                                           err, sizeof(err));
         if (schema == NULL
-                || ibmi_pg_create_lf(ctx->job->pg, schema, obj, &layout,
+                || ibmi_pg_create_lf(ctx->job->pg, schema, obj, layout,
                                      err, sizeof(err)) != 0) {
+            free(layout);
             return res_fail(res, "CPF7302", 30, 0, src_path,
                             "PostgreSQL CRTLF failed: %s", err);
         }
@@ -2832,7 +2850,8 @@ static int cmd_crtlf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     }
     snprintf(res->summary, sizeof(res->summary),
              "Logical file %s created in library %s (PFILE=%s, keys=%zu)",
-             obj, resolved_lib, layout.physical_file, layout.key_count);
+             obj, resolved_lib, layout->physical_file, layout->key_count);
+    free(layout);
     res->rc = 0;
     return 0;
 }
@@ -6516,9 +6535,9 @@ static int cl_compile_to_c(const IbmiBuildCtx *ctx, const char *src_path,
                 cl_extract_tail_cmd(stmts[i].text, 0, tail_buf, sizeof(tail_buf));
                 if (tail_buf[0] != '\0') cmd_s = tail_buf;
             }
-            cl_emit_indent(c_out, indent);
-            sb_append(c_out, "else {\n");
             if (cmd_s != NULL && eq_ci(cmd_s, "DO")) {
+                cl_emit_indent(c_out, indent);
+                sb_append(c_out, "else {\n");
                 if (bdepth < 64u) {
                     memset(&bstack[bdepth], 0, sizeof(bstack[0]));
                     bstack[bdepth++].kind = CL_BLK_ELSE;
@@ -6530,15 +6549,58 @@ static int cl_compile_to_c(const IbmiBuildCtx *ctx, const char *src_path,
                     free(stmts);
                     return res_fail(res, "CPD0013", 30, ln, src_path, "%s", err);
                 }
-                if (cl_emit_action_cmd(cmd_s, &ep, vars, nvars, dclf_file, NULL, 0u,
-                                       &need_exit_label, indent + 1u, stmts[i].line,
-                                       src_path, c_out, res) != 0) {
-                    free(stmts);
-                    return -1;
+                if (eq_ci(ep.command, "IF")) {
+                    const char *econd = ibmi_build_cl_get(&ep, "COND");
+                    const char *ethen = ibmi_build_cl_get(&ep, "THEN");
+                    char etail[1024];
+                    if (econd == NULL && ep.param_count >= 1u) econd = ep.params[0].value;
+                    if (ethen == NULL) {
+                        cl_extract_tail_cmd(cmd_s, 1, etail, sizeof(etail));
+                        if (etail[0] != '\0') ethen = etail;
+                    }
+                    cl_emit_indent(c_out, indent);
+                    sb_append(c_out, "else if (cl_rt_eval_cond(");
+                    sb_append_c_string(c_out, econd != NULL ? econd : "0");
+                    sb_append(c_out, ", vars, nvars)) {\n");
+                    if (ethen != NULL && eq_ci(ethen, "DO")) {
+                        if (bdepth < 64u) {
+                            memset(&bstack[bdepth], 0, sizeof(bstack[0]));
+                            bstack[bdepth++].kind = CL_BLK_IF;
+                        }
+                    } else if (ethen != NULL && ethen[0] != '\0') {
+                        IbmiBuildClParsed etp;
+                        if (ibmi_build_parse_cl(ethen, &etp, err, sizeof(err)) != 0) {
+                            unsigned ln = stmts[i].line;
+                            free(stmts);
+                            return res_fail(res, "CPD0013", 30, ln, src_path, "%s", err);
+                        }
+                        if (cl_emit_action_cmd(ethen, &etp, vars, nvars, dclf_file, NULL, 0u,
+                                               &need_exit_label, indent + 1u, stmts[i].line,
+                                               src_path, c_out, res) != 0) {
+                            free(stmts);
+                            return -1;
+                        }
+                        cl_emit_indent(c_out, indent);
+                        sb_append(c_out, "}\n");
+                    } else {
+                        cl_emit_indent(c_out, indent);
+                        sb_append(c_out, "}\n");
+                    }
+                } else {
+                    cl_emit_indent(c_out, indent);
+                    sb_append(c_out, "else {\n");
+                    if (cl_emit_action_cmd(cmd_s, &ep, vars, nvars, dclf_file, NULL, 0u,
+                                           &need_exit_label, indent + 1u, stmts[i].line,
+                                           src_path, c_out, res) != 0) {
+                        free(stmts);
+                        return -1;
+                    }
+                    cl_emit_indent(c_out, indent);
+                    sb_append(c_out, "}\n");
                 }
-                cl_emit_indent(c_out, indent);
-                sb_append(c_out, "}\n");
             } else {
+                cl_emit_indent(c_out, indent);
+                sb_append(c_out, "else {\n");
                 cl_emit_indent(c_out, indent);
                 sb_append(c_out, "}\n");
             }

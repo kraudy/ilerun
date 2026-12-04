@@ -501,7 +501,7 @@ static int fe_resolve_copybook(const char *cur_file, const char *src_root,
     const char *bases[4];
     size_t nb = 0u, bi, si;
     static const char *const exts[] = {
-        "", ".rpgleinc", ".rpgle", ".sqlrpgle", ".inc", ".cpy"
+        "", ".rpgleinc", ".rpgle", ".sqlrpgle", ".txt", ".include.rpgle", ".inc", ".cpy"
     };
     static const char *const std_dirs[] = {
         "qprotosrc", "qcpysrc", "qrpgleref", "qinclude", "qrpglesrc", "include", "copy"
@@ -546,16 +546,35 @@ static int fe_resolve_copybook(const char *cur_file, const char *src_root,
         fe_trim_inplace(mbr);
         slash = strchr(pf, '/');
         for (bi = 0u; bi < nb; bi++) {
-            char matched_dir[256], sub[PATH_MAX];
+            char matched_dir[256], matched_sub[256], sub[PATH_MAX];
             const char *pf_try = pf;
-            if (fe_find_entry_ci(bases[bi], pf_try, matched_dir, sizeof(matched_dir)) == 0
-                    && snprintf(sub, sizeof(sub), "%s/%s", bases[bi], matched_dir) < (int)sizeof(sub)
-                    && fe_find_file_ci(sub, mbr, exts, sizeof(exts) / sizeof(exts[0]),
-                                       out_path, cap) == 0) {
-                return 0;
-            }
-            if (slash != NULL && slash[1] != '\0') {
+            if (slash != NULL && slash != pf && slash[1] != '\0') {
+                char lib_part[128];
+                size_t ll = (size_t)(slash - pf);
+                if (ll >= sizeof(lib_part)) ll = sizeof(lib_part) - 1u;
+                memcpy(lib_part, pf, ll);
+                lib_part[ll] = '\0';
+                fe_trim_inplace(lib_part);
+                /* 1. Try <base>/<LIB>/<FILE>/<MBR>.* */
+                if (fe_find_entry_ci(bases[bi], lib_part, matched_dir, sizeof(matched_dir)) == 0
+                        && snprintf(sub, sizeof(sub), "%s/%s", bases[bi], matched_dir) < (int)sizeof(sub)
+                        && fe_find_entry_ci(sub, slash + 1, matched_sub, sizeof(matched_sub)) == 0) {
+                    char sub2[PATH_MAX];
+                    if (snprintf(sub2, sizeof(sub2), "%s/%s", sub, matched_sub) < (int)sizeof(sub2)
+                            && fe_find_file_ci(sub2, mbr, exts, sizeof(exts) / sizeof(exts[0]),
+                                               out_path, cap) == 0) {
+                        return 0;
+                    }
+                }
+                /* 2. Strip LIB/ prefix: try <base>/<FILE>/<MBR>.* */
                 if (fe_find_entry_ci(bases[bi], slash + 1, matched_dir, sizeof(matched_dir)) == 0
+                        && snprintf(sub, sizeof(sub), "%s/%s", bases[bi], matched_dir) < (int)sizeof(sub)
+                        && fe_find_file_ci(sub, mbr, exts, sizeof(exts) / sizeof(exts[0]),
+                                           out_path, cap) == 0) {
+                    return 0;
+                }
+            } else {
+                if (fe_find_entry_ci(bases[bi], pf_try, matched_dir, sizeof(matched_dir)) == 0
                         && snprintf(sub, sizeof(sub), "%s/%s", bases[bi], matched_dir) < (int)sizeof(sub)
                         && fe_find_file_ci(sub, mbr, exts, sizeof(exts) / sizeof(exts[0]),
                                            out_path, cap) == 0) {
@@ -671,6 +690,31 @@ static int fe_is_fixed_spec_line(const char *line, size_t len)
             || (toupper((unsigned char)line[23]) == 'D' && toupper((unsigned char)line[24]) == 'S')
             || (toupper((unsigned char)line[23]) == 'P' && (toupper((unsigned char)line[24]) == 'R' || toupper((unsigned char)line[24]) == 'I')))) {
         return 1;
+    }
+    /* Fixed D-spec subfield / PR / PI parameter with name starting right at col 7 (cols 7-21)
+     * and blank declaration type in cols 24-25 (e.g. "     DFIELD1          10A"). */
+    if (spec == 'D' && (fe_is_id_start(line[6]) || line[6] == '*')) {
+        size_t j, end_name = len < 21u ? len : 21u;
+        int in_q = 0, has_semi = 0, ok_name = 1, seen_sp = 0;
+        for (j = 6u; j < len; j++) {
+            if (line[j] == '\'') in_q = !in_q;
+            else if (!in_q && line[j] == ';') { has_semi = 1; break; }
+        }
+        if (!has_semi && (len <= 23u || (line[23] == ' ' && (len <= 24u || line[24] == ' ')))) {
+            for (j = 6u; j < end_name; j++) {
+                if (line[j] == ' ') {
+                    seen_sp = 1;
+                } else if (seen_sp) {
+                    /* Second token inside cols 7-21 (e.g. "dcl x") is not a single D-spec name */
+                    ok_name = 0;
+                    break;
+                } else if (!fe_is_id_char(line[j]) && !(j == 6u && line[j] == '*')) {
+                    ok_name = 0;
+                    break;
+                }
+            }
+            if (ok_name) return 1;
+        }
     }
     /* Fixed D-spec long-name continuation ending with "..." (e.g. DGetArtRefSalPrice...) */
     if (spec == 'D') {
@@ -842,34 +886,73 @@ static int fe_preprocess_source(IbmiIrModule *m, const char *file_path,
                 raw_len = bo;
             }
         }
-        /* Non-**FREE mixed source: normalize UTF-8 sequence/change tags in cols 1..5 */
-        if (!fully_free && raw_len >= 4u && (unsigned char)line_p[0] >= 0x80u) {
-            size_t ti = 0u;
-            while (ti < raw_len && ti < 12u && (unsigned char)line_p[ti] >= 0x80u) ti++;
-            if (ti > 0u && ti < raw_len && line_p[ti] == ' ') {
-                size_t sp = ti;
-                while (sp < raw_len && line_p[sp] == ' ') sp++;
-                if (sp < raw_len && sp - ti == 1u
-                        && strchr("HFDICOPhfdicop", line_p[sp]) != NULL
-                        && sp + 1u < raw_len
-                        && (line_p[sp + 1u] == '/' || line_p[sp + 1u] == '*'
-                            || line_p[sp + 1u] == ' ')) {
-                    size_t rem = raw_len - sp;
+        /* Non-**FREE mixed source: normalize columns 1..5 SEU tags / C1 bytes (U+0080..U+009F)
+         * and strip columns > 80 on fixed-format lines. */
+        if (!fully_free && raw_len >= 6u && line_p[0] != '/' && line_p[0] != '*') {
+            size_t bi = 0u, cols = 0u;
+            int has_nonspace_1_5 = 0, has_high_1_5 = 0, all_digits_1_5 = 1, bad_tag_ch = 0;
+            int col5_space = 0;
+            while (bi < raw_len && cols < 5u) {
+                unsigned char c0 = (unsigned char)line_p[bi];
+                if (c0 != ' ') has_nonspace_1_5 = 1;
+                if (c0 >= 0x80u) has_high_1_5 = 1;
+                if (!isdigit(c0)) all_digits_1_5 = 0;
+                if (c0 == ';' || c0 == '=' || c0 == '(' || c0 == '\'' || c0 == '/') bad_tag_ch = 1;
+                col5_space = (c0 == ' ');
+                if ((c0 & 0xE0u) == 0xC0u && bi + 1u < raw_len) bi += 2u;
+                else if ((c0 & 0xF0u) == 0xE0u && bi + 2u < raw_len) bi += 3u;
+                else if ((c0 & 0xF8u) == 0xF0u && bi + 3u < raw_len) bi += 4u;
+                else bi += 1u;
+                cols++;
+            }
+            if (cols == 5u && bi < raw_len && !bad_tag_ch) {
+                char col6 = line_p[bi];
+                char col7 = (bi + 1u < raw_len) ? line_p[bi + 1u] : '\0';
+                int is_comment7 = (col7 == '*' && (col6 == ' ' || strchr("HFDICOPhfdicop", col6) != NULL));
+                int is_dir7 = (col7 == '/' && (col6 == ' ' || col6 == 'C' || col6 == 'c' || col6 == 'H' || col6 == 'h'));
+                int is_spec6 = (strchr("HFDICOPhfdicop", col6) != NULL);
+                int tag_ok = !has_nonspace_1_5 || has_high_1_5 || all_digits_1_5
+                          || (col5_space && (isupper((unsigned char)col6) || is_comment7 || is_dir7));
+                if (tag_ok && (is_comment7 || is_dir7 || is_spec6)) {
+                    size_t rem = raw_len - bi;
                     if (5u + rem < sizeof(norm_line)) {
                         memset(norm_line, ' ', 5u);
-                        memcpy(norm_line + 5u, line_p + sp, rem);
+                        memcpy(norm_line + 5u, line_p + bi, rem);
                         norm_line[5u + rem] = '\0';
-                        line_p = norm_line;
-                        raw_len = 5u + rem;
-                    }
-                } else if (sp < raw_len) {
-                    size_t rem = raw_len - sp;
-                    if (5u + rem < sizeof(norm_line)) {
-                        memset(norm_line, ' ', 5u);
-                        memcpy(norm_line + 5u, line_p + sp, rem);
-                        norm_line[5u + rem] = '\0';
-                        line_p = norm_line;
-                        raw_len = 5u + rem;
+                        if (is_comment7 || is_dir7
+                                || (!in_free && fe_is_fixed_spec_line(norm_line, 5u + rem))
+                                || (in_free && toupper((unsigned char)col6) == 'C'
+                                    && fe_is_fixed_spec_line(norm_line, 5u + rem))) {
+                            size_t nlen = 5u + rem;
+                            /* Strip UTF-8 C1 bytes (U+0080..U+009F) or raw 0x80..0x9F on comments */
+                            if (is_comment7) {
+                                size_t si = 5u, so = 5u;
+                                while (si < nlen) {
+                                    unsigned char uc = (unsigned char)norm_line[si];
+                                    if (uc == 0xC2u && si + 1u < nlen
+                                            && (unsigned char)norm_line[si + 1u] >= 0x80u
+                                            && (unsigned char)norm_line[si + 1u] <= 0x9Fu) {
+                                        norm_line[so++] = ' ';
+                                        si += 2u;
+                                    } else if (uc >= 0x80u && uc <= 0x9Fu) {
+                                        norm_line[so++] = ' ';
+                                        si += 1u;
+                                    } else {
+                                        norm_line[so++] = norm_line[si++];
+                                    }
+                                }
+                                nlen = so;
+                                norm_line[nlen] = '\0';
+                            } else if (!in_free && is_spec6 && !is_dir7 && nlen > 80u) {
+                                /* Fixed-format RPG IV ignores columns > 80 (change dates / comments) */
+                                nlen = 80u;
+                                norm_line[nlen] = '\0';
+                            }
+                            if (has_nonspace_1_5 || nlen != raw_len || line_p != norm_line) {
+                                line_p = norm_line;
+                                raw_len = nlen;
+                            }
+                        }
                     }
                 }
             }
@@ -1257,24 +1340,54 @@ static int fe_preprocess_source(IbmiIrModule *m, const char *file_path,
             continue;
         }
 
-        /* Fixed-format H/F/D/C/P line when not in free mode */
-        if (!fully_free && !in_free && cur.len == 0u && fe_is_fixed_spec_line(line_p, raw_len)) {
-            if (line_p[6] != '*') {
-                char fixed_line[1024];
-                size_t fl = raw_len < sizeof(fixed_line) - 1u ? raw_len : sizeof(fixed_line) - 1u;
-                memcpy(fixed_line, line_p, fl);
-                fixed_line[fl] = '\0';
-                if (fe_vec_push(out, intern_file, cur_line, fixed_line, 1) != 0) {
-                    fb_free(&cur);
-                    fb_free(&fixed_sql);
-                    return ibmi_ir_add_diag(m, "RNF0099", 40, cur_line, intern_file, "out of memory");
+        /* Fixed-format H/F/D/C/P line when not in free mode,
+         * OR fixed-format C-spec line mixed inside /free ... /end-free in non-**FREE source. */
+        if (!fully_free && cur.len == 0u && !str_cont && !in_block_comment
+                && ((!in_free && fe_is_fixed_spec_line(line_p, raw_len))
+                    || (in_free && raw_len >= 7u && toupper((unsigned char)line_p[5]) == 'C'
+                        && fe_is_fixed_spec_line(line_p, raw_len)
+                        && (line_p[6] == '*' || line_p[6] == '/' || line_p[6] == '+'
+                            || (raw_len >= 26u && line_p[6] == ' '))))) {
+            int accept_fixed = 1;
+            if (in_free && line_p[6] != '*' && line_p[6] != '/' && line_p[6] != '+') {
+                size_t ci;
+                int in_q = 0, has_semi = 0;
+                char chk_op[32];
+                for (ci = 6u; ci < raw_len; ci++) {
+                    if (line_p[ci] == '\'') in_q = !in_q;
+                    else if (!in_q && line_p[ci] == ';') { has_semi = 1; break; }
                 }
+                chk_op[0] = '\0';
+                if (!has_semi && raw_len >= 26u) {
+                    size_t cs = 25u, ce = raw_len < 35u ? raw_len : 35u, cl = 0u;
+                    while (cs < ce && line_p[cs] == ' ') cs++;
+                    while (cs < ce && cl + 1u < sizeof(chk_op) && line_p[cs] != ' ') {
+                        chk_op[cl++] = line_p[cs++];
+                    }
+                    chk_op[cl] = '\0';
+                }
+                if (has_semi || chk_op[0] == '\0') accept_fixed = 0;
             }
-            saw_code = 1;
-            if (nl == NULL) break;
-            p = nl + 1;
-            cur_line++;
-            continue;
+            if (accept_fixed) {
+                if (line_p[6] != '*') {
+                    char fixed_line[1024];
+                    size_t fl = raw_len;
+                    if (fl > 80u) fl = 80u;
+                    if (fl >= sizeof(fixed_line)) fl = sizeof(fixed_line) - 1u;
+                    memcpy(fixed_line, line_p, fl);
+                    fixed_line[fl] = '\0';
+                    if (fe_vec_push(out, intern_file, cur_line, fixed_line, 1) != 0) {
+                        fb_free(&cur);
+                        fb_free(&fixed_sql);
+                        return ibmi_ir_add_diag(m, "RNF0099", 40, cur_line, intern_file, "out of memory");
+                    }
+                }
+                saw_code = 1;
+                if (nl == NULL) break;
+                p = nl + 1;
+                cur_line++;
+                continue;
+            }
         }
 
         /* Fixed-format O-spec lines (program-described printer/file output) at col 6,
@@ -1685,8 +1798,43 @@ static void fe_register_implicit_file_var(FeParser *fp, const char *name,
                                           const IbmiIrType *t, unsigned line)
 {
     IbmiIrVar v;
+    IbmiIrVar *ex = NULL;
+    size_t gi;
     if (name == NULL || name[0] == '\0') return;
-    if (ibmi_ir_find_var(fp->m, NULL, name) != NULL) return;
+    for (gi = 0u; gi < fp->m->n_globals; gi++) {
+        if (fe_eq_ci(fp->m->globals[gi].name, name)) {
+            ex = &fp->m->globals[gi];
+            break;
+        }
+    }
+    if (ex != NULL) {
+        if (ex->is_ds_alias && ex->parent_ds[0] != '\0') {
+            size_t di, fi;
+            for (di = 0u; di < fp->m->n_structs; di++) {
+                IbmiIrDs *ds = &fp->m->structs[di];
+                if (!fe_eq_ci(ds->name, ex->parent_ds)) continue;
+                for (fi = 0u; fi < ds->n_fields; fi++) {
+                    if (fe_eq_ci(ds->fields[fi].name, name) && ds->fields[fi].is_untyped_default) {
+                        ds->fields[fi].type = *t;
+                        ds->fields[fi].is_untyped_default = 0u;
+                        (void)ibmi_ir_compute_ds_layout(fp->m, ds, fp->m->source_file, line);
+                        ex->type = *t;
+                        ex->is_file_field = 1u;
+                        /* Refresh parent DS var length too */
+                        for (gi = 0u; gi < fp->m->n_globals; gi++) {
+                            if (fe_eq_ci(fp->m->globals[gi].name, ds->name)
+                                    && fp->m->globals[gi].type.kind == IBMI_IR_TY_DS) {
+                                fp->m->globals[gi].type.length = ds->byte_size;
+                            }
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        return;
+    }
     memset(&v, 0, sizeof(v));
     fe_copy_upper(v.name, sizeof(v.name), name);
     v.type = *t;
@@ -2056,15 +2204,20 @@ static void fe_introspect_file(FeParser *fp, IbmiIrFile *f)
             static const char *const sql_exts[] = { ".table", ".table.sql", ".sql" };
             char dpath[PATH_MAX];
             if (fe_find_src_dds(fp, lookup_name, disk_exts, 5u, dpath, sizeof(dpath)) == 0) {
-                IbmiStoreLayout lay;
+                IbmiStoreLayout *lay = (IbmiStoreLayout *)calloc(1u, sizeof(*lay));
                 const char *refs[64];
-                char ref_bufs[64][PATH_MAX];
-                size_t n_refs = fe_collect_pf_refs(fp, dpath, refs, ref_bufs, 64u);
-                memset(&lay, 0, sizeof(lay));
-                if (ibmi_dds_parse(dpath, refs, n_refs, &lay, err, sizeof(err)) == 0) {
-                    fe_load_disk_layout_into_file(fp, f, &lay);
-                    return;
+                char (*ref_bufs)[PATH_MAX] = (char (*)[PATH_MAX])calloc(64u, sizeof(*ref_bufs));
+                if (lay != NULL && ref_bufs != NULL) {
+                    size_t n_refs = fe_collect_pf_refs(fp, dpath, refs, ref_bufs, 64u);
+                    if (ibmi_dds_parse(dpath, refs, n_refs, lay, err, sizeof(err)) == 0) {
+                        fe_load_disk_layout_into_file(fp, f, lay);
+                        free(ref_bufs);
+                        free(lay);
+                        return;
+                    }
                 }
+                free(ref_bufs);
+                free(lay);
             }
             if (fe_find_src_dds(fp, lookup_name, sql_exts, 3u, dpath, sizeof(dpath)) == 0) {
                 IbmiIrDs tmp_ds;
@@ -2394,11 +2547,13 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
 {
     char *text = NULL;
     const char *p;
-    IbmiIrDsField flds[128];
+    IbmiIrDsField *flds = NULL;
     size_t nf = 0u;
     int depth = 0;
     char target_tbl[128];
     if (fe_read_file_text(sql_path, &text) != 0 || text == NULL) return;
+    flds = (IbmiIrDsField *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*flds));
+    if (flds == NULL) { free(text); return; }
     target_tbl[0] = '\0';
     if (match_name != NULL && match_name[0] != '\0') {
         fe_copy_upper(target_tbl, sizeof(target_tbl), match_name);
@@ -2506,10 +2661,11 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
         p++;
     }
     if (depth == 0) {
+        free(flds);
         free(text);
         return;
     }
-    while (*p != '\0' && depth > 0 && nf < 128u) {
+    while (*p != '\0' && depth > 0 && nf < IBMI_STORE_MAX_FIELDS) {
         char col[64], typ[32], targs[64];
         /* Skip whitespace, commas, and -- comments */
         while (*p != '\0') {
@@ -2573,7 +2729,7 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
         }
     }
     /* Parse trailing RCDFMT <fmt> (up to ';') and ALTER TABLE <tbl> ADD [COLUMN] <col> <type>... */
-    while (*p != '\0' && *p != ';' && nf < 128u) {
+    while (*p != '\0' && *p != ';') {
         if (p[0] == '-' && p[1] == '-') {
             while (*p != '\0' && *p != '\n') p++;
             continue;
@@ -2590,7 +2746,7 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
         }
         p++;
     }
-    while (*p != '\0' && nf < 128u && match_name == NULL) {
+    while (*p != '\0' && nf < IBMI_STORE_MAX_FIELDS && match_name == NULL) {
         if (p[0] == '-' && p[1] == '-') {
             while (*p != '\0' && *p != '\n') p++;
             continue;
@@ -2602,7 +2758,7 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
             if (fe_read_word(&q, kw, sizeof(kw)) == 0 && fe_eq_ci(kw, "TABLE")
                     && fe_read_word(&q, tname, sizeof(tname)) == 0) {
                 p = q;
-                while (*p != '\0' && *p != ';' && nf < 128u) {
+                while (*p != '\0' && *p != ';' && nf < IBMI_STORE_MAX_FIELDS) {
                     if (p[0] == '-' && p[1] == '-') {
                         while (*p != '\0' && *p != '\n') p++;
                         continue;
@@ -2647,6 +2803,7 @@ static void fe_introspect_sql_ddl_ds_match(FeParser *fp, IbmiIrDs *ds, const cha
             ds->n_fields = nf;
         }
     }
+    free(flds);
 }
 
 static void fe_introspect_sql_ddl_ds(FeParser *fp, IbmiIrDs *ds, const char *sql_path,
@@ -2731,15 +2888,20 @@ static void fe_introspect_extname_ds(FeParser *fp, IbmiIrDs *ds)
         static const char *const disk_exts[] = { ".pf", ".lf", ".pf.dds", ".lf.dds", ".dds" };
         char dpath[PATH_MAX];
         if (fe_find_src_dds(fp, lookup_name, disk_exts, 5u, dpath, sizeof(dpath)) == 0) {
-            IbmiStoreLayout lay;
+            IbmiStoreLayout *lay = (IbmiStoreLayout *)calloc(1u, sizeof(*lay));
             const char *refs[64];
-            char ref_bufs[64][PATH_MAX];
-            size_t n_refs = fe_collect_pf_refs(fp, dpath, refs, ref_bufs, 64u);
-            memset(&lay, 0, sizeof(lay));
-            if (ibmi_dds_parse(dpath, refs, n_refs, &lay, err, sizeof(err)) == 0) {
-                fe_load_layout_into_extname_ds(fp, ds, &lay);
-                return;
+            char (*ref_bufs)[PATH_MAX] = (char (*)[PATH_MAX])calloc(64u, sizeof(*ref_bufs));
+            if (lay != NULL && ref_bufs != NULL) {
+                size_t n_refs = fe_collect_pf_refs(fp, dpath, refs, ref_bufs, 64u);
+                if (ibmi_dds_parse(dpath, refs, n_refs, lay, err, sizeof(err)) == 0) {
+                    fe_load_layout_into_extname_ds(fp, ds, lay);
+                    free(ref_bufs);
+                    free(lay);
+                    return;
+                }
             }
+            free(ref_bufs);
+            free(lay);
         }
     }
     /* Source-tree SQL DDL (.table/.table.sql/.sql) fallback */
@@ -3387,13 +3549,18 @@ static IbmiIrExpr *fe_parse_bif(FeExprCtx *ec)
                     char id[IBMI_IR_MAX_NAME];
                     if (fe_read_ident(&ec->p, id, sizeof(id)) == 0) {
                         fe_skip_ws(&ec->p);
-                        if (*ec->p == ')' && ibmi_ir_find_ds(ec->fp->m, ec->fp->cur_proc, id) != NULL) {
+                        if ((*ec->p == ')' || *ec->p == ':')
+                                && ibmi_ir_find_ds(ec->fp->m, ec->fp->cur_proc, id) != NULL) {
                             IbmiIrExpr *ve = fe_new_expr(ec, IBMI_IR_EXPR_VAR);
                             if (ve == NULL) return NULL;
                             fe_copy_str(ve->u.var.name, sizeof(ve->u.var.name), id);
                             ve->type.kind = IBMI_IR_TY_DS;
                             fe_copy_str(ve->type.ds_name, sizeof(ve->type.ds_name), id);
                             args[n_args++] = ve;
+                            if (*ec->p == ':') {
+                                ec->p++;
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -4633,11 +4800,15 @@ static int fe_parse_type(FeParser *fp, const char **p, const char *file,
     }
     if (fe_eq_ci(tname, "LIKEDS")) {
         char inner[64];
+        const IbmiIrDs *ref;
         if (fe_read_paren(p, inner, sizeof(inner)) != 0) {
             return ibmi_ir_add_diag(fp->m, "RNF3308", 30, line, file, "Malformed LIKEDS(...)");
         }
         out->kind = IBMI_IR_TY_DS;
         fe_copy_upper(out->ds_name, sizeof(out->ds_name), inner);
+        ref = ibmi_ir_find_ds(fp->m, fp->cur_proc, out->ds_name);
+        if (ref == NULL) ref = ibmi_ir_find_ds(fp->m, NULL, out->ds_name);
+        if (ref != NULL) out->length = ref->byte_size;
         return 0;
     }
     if (fe_eq_ci(tname, "FLOAT")) {
@@ -5108,10 +5279,30 @@ static int fe_finalize_ds(FeParser *fp, IbmiIrDs *ds,
             return -1;
         }
     }
-    /* Register unqualified DS subfields as directly visible variables (when not template/qualified/dim) */
+    /* Register unqualified DS subfields as directly visible variables (when not template/qualified/dim).
+     * If a module-level variable with the same name already exists (e.g. from an externally-described
+     * F-spec file), bind it to this DS subfield as canonical shared storage (RPG IV shared storage). */
     if (!ds->is_qualified && !ds->is_template && ds->dim == 0u) {
         for (i = 0u; i < ds->n_fields; i++) {
-            if (ibmi_ir_find_var(fp->m, fp->cur_proc, ds->fields[i].name) == NULL) {
+            IbmiIrVar *existing = NULL;
+            if (fp->cur_proc != NULL) {
+                size_t vi;
+                for (vi = 0u; vi < fp->cur_proc->n_vars; vi++) {
+                    if (fe_eq_ci(fp->cur_proc->vars[vi].name, ds->fields[i].name)) {
+                        existing = &fp->cur_proc->vars[vi];
+                        break;
+                    }
+                }
+            } else {
+                size_t gi;
+                for (gi = 0u; gi < fp->m->n_globals; gi++) {
+                    if (fe_eq_ci(fp->m->globals[gi].name, ds->fields[i].name)) {
+                        existing = &fp->m->globals[gi];
+                        break;
+                    }
+                }
+            }
+            if (existing == NULL) {
                 IbmiIrVar v;
                 memset(&v, 0, sizeof(v));
                 fe_copy_upper(v.name, sizeof(v.name), ds->fields[i].name);
@@ -5124,6 +5315,14 @@ static int fe_finalize_ds(FeParser *fp, IbmiIrDs *ds,
                 v.init_expr = ds->fields[i].init_expr;
                 v.line = ds->fields[i].line;
                 (void)fe_add_var(fp, fp->cur_proc, &v);
+            } else if (fp->cur_proc == NULL && !existing->is_ds_alias
+                       && !existing->is_param && existing->type.kind != IBMI_IR_TY_DS) {
+                existing->is_ds_alias = 1u;
+                existing->indds_pos = ds->fields[i].ind_num;
+                fe_copy_upper(existing->parent_ds, sizeof(existing->parent_ds), ds->name);
+                if (ds->fields[i].dim > 0u && existing->dim == 0u) {
+                    existing->dim = ds->fields[i].dim;
+                }
             }
         }
     }
@@ -5174,7 +5373,7 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
     char dname[IBMI_IR_MAX_NAME];
     IbmiIrDs ds_tmp;
     IbmiIrDs *ds;
-    IbmiIrDsField flds[128];
+    IbmiIrDsField *flds = NULL;
     size_t nf = 0u;
     int needs_end = 1;
 
@@ -5278,6 +5477,10 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
 
     if (needs_end) {
         int found_end = 0;
+        flds = (IbmiIrDsField *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*flds));
+        if (flds == NULL) {
+            return ibmi_ir_add_diag(fp->m, "RNF0099", 40, line, file, "out of memory");
+        }
         while (*idx + 1u < vec->count) {
             const FeRawStmt *st;
             const char *sp;
@@ -5293,9 +5496,10 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             if (fe_eq_ci(sname, "DCL-SUBF")) {
                 if (fe_read_ident(&sp, sname, sizeof(sname)) != 0) continue;
             }
-            if (nf >= 128u) {
+            if (nf >= IBMI_STORE_MAX_FIELDS) {
+                free(flds);
                 return ibmi_ir_add_diag(fp->m, "RNF0099", 30, st->line, st->file,
-                                        "Too many DS subfields");
+                                        "Too many DS subfields (max %u)", (unsigned)IBMI_STORE_MAX_FIELDS);
             }
             memset(&flds[nf], 0, sizeof(flds[nf]));
             fe_copy_upper(flds[nf].name, sizeof(flds[nf].name), sname);
@@ -5309,6 +5513,7 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                 } else {
                     flds[nf].type.kind = IBMI_IR_TY_CHAR;
                     flds[nf].type.length = 1u;
+                    flds[nf].is_untyped_default = 1u;
                 }
             } else if (fe_parse_type(fp, &sp, st->file, st->line, &flds[nf].type) != 0) {
                 /* Subfield may have keywords without explicit type (e.g. Val1 POS(1) or OVERLAY(...)) */
@@ -5319,7 +5524,9 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                         || fe_starts_ci(sp, "DIM") || fe_starts_ci(sp, "INZ")) {
                     flds[nf].type.kind = IBMI_IR_TY_CHAR;
                     flds[nf].type.length = 1u;
+                    flds[nf].is_untyped_default = 1u;
                 } else {
+                    free(flds);
                     return ibmi_ir_add_diag(fp->m, "RNF3308", 30, st->line, st->file,
                                             "Invalid subfield type for '%s'", sname);
                 }
@@ -5341,19 +5548,23 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                     flds[nf].dim = fe_eval_dim_arg(fp, inner);
                 } else if (fe_eq_ci(kw, "INZ") && has_p && inner[0] != '\0') {
                     flds[nf].init_expr = fe_parse_full_expr(fp, inner, st->file, st->line);
-                    if (flds[nf].init_expr == NULL) return -1;
+                    if (flds[nf].init_expr == NULL) { free(flds); return -1; }
                 }
             }
             nf++;
         }
         if (!found_end) {
+            free(flds);
             return ibmi_ir_add_diag(fp->m, "RNF5177", 30, line, file,
                                     "DCL-DS missing matching END-DS");
         }
         if (nf > 0u) {
             size_t total = ds_tmp.n_fields + nf;
             IbmiIrDsField *all = (IbmiIrDsField *)ibmi_ir_alloc(fp->m, total * sizeof(*all));
-            if (all == NULL) return ibmi_ir_add_diag(fp->m, "RNF0099", 40, line, file, "out of memory");
+            if (all == NULL) {
+                free(flds);
+                return ibmi_ir_add_diag(fp->m, "RNF0099", 40, line, file, "out of memory");
+            }
             if (ds_tmp.n_fields > 0u) {
                 memcpy(all, ds_tmp.fields, ds_tmp.n_fields * sizeof(*all));
             }
@@ -5361,6 +5572,7 @@ static int fe_parse_dcl_ds(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             ds_tmp.fields = all;
             ds_tmp.n_fields = total;
         }
+        free(flds);
     }
 
     ds = fe_add_ds(fp, fp->cur_proc, &ds_tmp);
@@ -5522,6 +5734,59 @@ static int fe_parse_dcl_pr(FeParser *fp, const FeStmtVec *vec, size_t *idx,
     return 0;
 }
 
+static int fe_instantiate_main_likeds_param(FeParser *fp, IbmiIrVar *v,
+                                            const char *file, unsigned line)
+{
+    const IbmiIrDs *tmpl;
+    IbmiIrDs *existing;
+    IbmiIrDs ds_tmp;
+    IbmiIrDs *ds;
+    if (fp == NULL || fp->cur_proc != NULL || v == NULL) return 0;
+    if (v->type.kind != IBMI_IR_TY_DS || v->type.ds_name[0] == '\0') return 0;
+    /* If a concrete DS already exists with the parameter's exact name, reuse it. */
+    existing = (IbmiIrDs *)ibmi_ir_find_ds(fp->m, NULL, v->name);
+    if (existing != NULL && !existing->is_template) {
+        if (existing->byte_size > 0u) v->type.length = existing->byte_size;
+        fe_copy_upper(v->type.ds_name, sizeof(v->type.ds_name), existing->name);
+        return 0;
+    }
+    tmpl = ibmi_ir_find_ds(fp->m, NULL, v->type.ds_name);
+    if (tmpl == NULL) {
+        return ibmi_ir_add_diag(fp->m, "RNF3308", 30, line, file,
+                                "LIKEDS references undefined DS '%s'", v->type.ds_name);
+    }
+    memset(&ds_tmp, 0, sizeof(ds_tmp));
+    fe_copy_upper(ds_tmp.name, sizeof(ds_tmp.name), v->name);
+    fe_copy_upper(ds_tmp.likeds, sizeof(ds_tmp.likeds), tmpl->name);
+    ds_tmp.is_qualified = 1u;
+    ds_tmp.is_template = 0u;
+    ds_tmp.dim = v->dim;
+    ds_tmp.byte_size = tmpl->byte_size;
+    ds_tmp.line = line;
+    if (tmpl->n_fields > 0u) {
+        size_t bi;
+        ds_tmp.fields = (IbmiIrDsField *)ibmi_ir_alloc(fp->m, tmpl->n_fields * sizeof(IbmiIrDsField));
+        if (ds_tmp.fields == NULL) {
+            return ibmi_ir_add_diag(fp->m, "RNF0099", 40, line, file, "out of memory");
+        }
+        memcpy(ds_tmp.fields, tmpl->fields, tmpl->n_fields * sizeof(IbmiIrDsField));
+        ds_tmp.n_fields = tmpl->n_fields;
+        for (bi = 0u; bi < ds_tmp.n_fields; bi++) {
+            ds_tmp.fields[bi].has_byte_offset = 1u;
+            ds_tmp.fields[bi].overlay_target[0] = '\0';
+            ds_tmp.fields[bi].overlay_pos = 0u;
+        }
+    }
+    ds = fe_add_ds(fp, NULL, &ds_tmp);
+    if (ds == NULL) {
+        return ibmi_ir_add_diag(fp->m, "RNF0099", 40, line, file, "Too many data structures");
+    }
+    if (ibmi_ir_compute_ds_layout(fp->m, ds, file, line) != 0) return -1;
+    v->type.length = ds->byte_size;
+    fe_copy_upper(v->type.ds_name, sizeof(v->type.ds_name), ds->name);
+    return 0;
+}
+
 static int fe_parse_dcl_pi(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                            const char *p, const char *file, unsigned line)
 {
@@ -5576,6 +5841,9 @@ static int fe_parse_dcl_pi(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                                     "Invalid parameter type for '%s' in DCL-PI", aname);
         }
         if (fe_parse_var_keywords(fp, sp, &v, st->file, st->line) != 0) return -1;
+        if (fp->cur_proc == NULL && fe_instantiate_main_likeds_param(fp, &v, st->file, st->line) != 0) {
+            return -1;
+        }
         if (fe_add_var(fp, fp->cur_proc, &v) == NULL) {
             return ibmi_ir_add_diag(fp->m, "RNF0099", 40, st->line, st->file, "out of memory");
         }
@@ -6609,6 +6877,28 @@ static int fe_kws_has_like(const char *kws)
     return 0;
 }
 
+static int fe_d_kws_unclosed_quote(const char *s, size_t *last_ns_out)
+{
+    int in_q = 0;
+    size_t i = 0u, last_ns = 0u;
+    while (s[i] != '\0') {
+        if (s[i] == '\'') {
+            if (in_q && s[i + 1u] == '\'') {
+                last_ns = i + 2u;
+                i += 2u;
+                continue;
+            }
+            in_q = !in_q;
+        }
+        if (!isspace((unsigned char)s[i])) {
+            last_ns = i + 1u;
+        }
+        i++;
+    }
+    if (last_ns_out != NULL) *last_ns_out = last_ns;
+    return in_q;
+}
+
 static void fe_collect_fixed_d_cont(const FeStmtVec *vec, size_t *idx,
                                     char *kws, size_t kws_cap)
 {
@@ -6616,6 +6906,8 @@ static void fe_collect_fixed_d_cont(const FeStmtVec *vec, size_t *idx,
             && toupper((unsigned char)vec->items[*idx + 1u].text[5]) == 'D') {
         char cn[32], cdt[4], clen[16], cit[4], cdec[8], ckws[256];
         const char *nl = vec->items[*idx + 1u].text;
+        size_t last_ns = 0u;
+        int in_q;
         fe_parse_fixed_slice(nl, 7u, 21u, cn, sizeof(cn));
         fe_parse_fixed_slice(nl, 24u, 25u, cdt, sizeof(cdt));
         fe_parse_fixed_slice(nl, 33u, 39u, clen, sizeof(clen));
@@ -6626,7 +6918,67 @@ static void fe_collect_fixed_d_cont(const FeStmtVec *vec, size_t *idx,
             break;
         }
         (*idx)++;
-        if (ckws[0] != '\0') {
+        in_q = fe_d_kws_unclosed_quote(kws, &last_ns);
+        if (in_q && last_ns > 0u && (kws[last_ns - 1u] == '+' || kws[last_ns - 1u] == '-')) {
+            char cont_ch = kws[last_ns - 1u];
+            char raw_cont[128];
+            size_t nl_len = strlen(nl);
+            size_t start_col = 43u; /* col 44 (0-based) */
+            size_t end_col = nl_len < 80u ? nl_len : 80u;
+            size_t rlen = 0u, cur_l;
+            kws[last_ns - 1u] = '\0';
+            if (cont_ch == '+') {
+                /* '+' continues at the first non-blank character in cols 7-80 */
+                start_col = 6u;
+                while (start_col < end_col && (nl[start_col] == ' ' || nl[start_col] == '\t')) {
+                    start_col++;
+                }
+            }
+            if (start_col < end_col) {
+                rlen = end_col - start_col;
+                if (rlen >= sizeof(raw_cont)) rlen = sizeof(raw_cont) - 1u;
+                memcpy(raw_cont, nl + start_col, rlen);
+            }
+            raw_cont[rlen] = '\0';
+            /* Trim only trailing CR/spaces after the last non-space char (which is '-'/'+' if
+             * continuing, preserving any literal spaces before the continuation marker, or the
+             * closing quote/paren on the final chunk). */
+            while (rlen > 0u && raw_cont[rlen - 1u] == '\r') {
+                raw_cont[--rlen] = '\0';
+            }
+            if (cont_ch == '-' && rlen > 0u) {
+                size_t r_end = rlen;
+                while (r_end > 0u && (raw_cont[r_end - 1u] == ' ' || raw_cont[r_end - 1u] == '\t')) {
+                    r_end--;
+                }
+                if (r_end > 0u && (raw_cont[r_end - 1u] == '-' || raw_cont[r_end - 1u] == '+')) {
+                    raw_cont[r_end] = '\0';
+                    rlen = r_end;
+                } else {
+                    /* Check if quote closed on this chunk: only trim outside the closing quote */
+                    int q_in = 1;
+                    size_t qi;
+                    for (qi = 0u; qi < rlen; qi++) {
+                        if (raw_cont[qi] == '\'') {
+                            if (q_in && qi + 1u < rlen && raw_cont[qi + 1u] == '\'') qi++;
+                            else q_in = !q_in;
+                        }
+                    }
+                    if (!q_in) {
+                        raw_cont[r_end] = '\0';
+                        rlen = r_end;
+                    }
+                }
+            } else {
+                while (rlen > 0u && (raw_cont[rlen - 1u] == ' ' || raw_cont[rlen - 1u] == '\t')) {
+                    raw_cont[--rlen] = '\0';
+                }
+            }
+            cur_l = strlen(kws);
+            if (cur_l < kws_cap - 1u && rlen > 0u) {
+                fe_copy_str(kws + cur_l, kws_cap - cur_l, raw_cont);
+            }
+        } else if (ckws[0] != '\0') {
             size_t cur_l = strlen(kws);
             if (cur_l > 0u && cur_l + 1u < kws_cap) {
                 kws[cur_l++] = ' ';
@@ -6637,6 +6989,60 @@ static void fe_collect_fixed_d_cont(const FeStmtVec *vec, size_t *idx,
             }
         }
     }
+}
+
+static void fe_define_inline_c_field(FeParser *fp, const char *line, const char *res,
+                                     unsigned line_no)
+{
+    char rlen_s[16], rdec_s[8];
+    unsigned len_v, dec_v;
+    IbmiIrVar v;
+    if (res == NULL || res[0] == '\0' || !fe_is_id_start(res[0])) return;
+    if (strchr(res, '(') != NULL || strchr(res, '.') != NULL || strchr(res, ':') != NULL) return;
+    fe_parse_fixed_slice(line, 64u, 68u, rlen_s, sizeof(rlen_s));
+    fe_parse_fixed_slice(line, 69u, 70u, rdec_s, sizeof(rdec_s));
+    if (rlen_s[0] == '\0') return;
+    if (ibmi_ir_find_var(fp->m, fp->cur_proc, res) != NULL) return;
+    if (ibmi_ir_find_ds(fp->m, fp->cur_proc, res) != NULL) return;
+    len_v = (unsigned)strtoul(rlen_s, NULL, 10);
+    dec_v = (unsigned)strtoul(rdec_s, NULL, 10);
+    if (len_v == 0u) return;
+    memset(&v, 0, sizeof(v));
+    fe_copy_upper(v.name, sizeof(v.name), res);
+    v.param_idx = -1;
+    v.line = line_no;
+    if (rdec_s[0] != '\0') {
+        v.type.kind = IBMI_IR_TY_PACKED;
+        v.type.digits = len_v;
+        v.type.scale = dec_v;
+    } else {
+        v.type.kind = IBMI_IR_TY_CHAR;
+        v.type.length = len_v;
+    }
+    (void)fe_add_var(fp, fp->cur_proc, &v);
+}
+
+static int fe_emit_ind_assign_expr(FeParser *fp, IbmiIrStmtList *list,
+                                   const char *ind2, const char *rhs_text,
+                                   const char *file, unsigned line_no)
+{
+    char lhs_s[16];
+    IbmiIrStmt *as;
+    if (ind2 == NULL || !(isdigit((unsigned char)ind2[0]) && isdigit((unsigned char)ind2[1]))) {
+        return 0;
+    }
+    as = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*as));
+    if (as == NULL) return -1;
+    snprintf(lhs_s, sizeof(lhs_s), "*IN%.2s", ind2);
+    as->kind = IBMI_IR_STMT_ASSIGN;
+    as->line = line_no;
+    as->file = file;
+    as->u.assign.op = IBMI_IR_ASSIGN_EQ;
+    as->u.assign.lhs = fe_parse_full_expr(fp, lhs_s, file, line_no);
+    as->u.assign.rhs = fe_parse_full_expr(fp, rhs_text, file, line_no);
+    if (as->u.assign.lhs == NULL || as->u.assign.rhs == NULL) return -1;
+    (void)ibmi_ir_stmt_list_push(fp->m, list, as);
+    return 0;
 }
 
 static int fe_fixed_d_make_type(FeParser *fp, const char *flen, const char *itype,
@@ -6801,7 +7207,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
 
     /* D-spec -> DCL-S / DCL-C / DCL-DS / DCL-PR / DCL-PI */
     if (spec == 'D') {
-        char dname[64], dtype[4], flen[16], itype[4], dec[8], kws[512];
+        char dname[64], dtype[4], flen[16], itype[4], dec[8], kws[1024];
         unsigned len_v, dec_v;
         /* Check for long-name continuation ending with "..." (e.g. DGetArtRefSalPrice...) */
         {
@@ -6832,7 +7238,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
         dec_v = (unsigned)strtoul(dec, NULL, 10);
 
         if (fe_eq_ci(dtype, "C")) {
-            char synth[768];
+            char synth[1536];
             snprintf(synth, sizeof(synth), "%s %s", dname, kws);
             return fe_parse_dcl_c(fp, synth, st->file, st->line);
         }
@@ -6970,6 +7376,11 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                                               vec->items[*idx].file, vec->items[*idx].line) != 0) {
                         return -1;
                     }
+                    if (fp->cur_proc == NULL
+                            && fe_instantiate_main_likeds_param(fp, &v, vec->items[*idx].file,
+                                                                vec->items[*idx].line) != 0) {
+                        return -1;
+                    }
                     if (fp->cur_proc == NULL) {
                         size_t gi;
                         int updated = 0;
@@ -6992,7 +7403,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             return 0;
         }
         if (fe_eq_ci(dtype, "S") || dtype[0] == '\0') {
-            char synth[768];
+            char synth[1536];
             char tstr[64];
             if (dname[0] == '\0') return 0; /* continuation/blank */
             if (len_v == 0u && itype[0] == '\0' && dec[0] == '\0' && fe_kws_has_like(kws)) {
@@ -7035,7 +7446,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
         if (fe_eq_ci(dtype, "DS")) {
             IbmiIrDs ds_tmp;
             IbmiIrDs *ds;
-            IbmiIrDsField flds[128];
+            IbmiIrDsField *flds = NULL;
             size_t nf = 0u;
             const char *kp = kws;
             char ds_kind[4];
@@ -7135,9 +7546,13 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                 }
             }
             /* Collect subsequent fixed D-spec subfields (dtype == "") */
+            flds = (IbmiIrDsField *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*flds));
+            if (flds == NULL) {
+                return ibmi_ir_add_diag(fp->m, "RNF0099", 40, st->line, st->file, "out of memory");
+            }
             while (*idx + 1u < vec->count && vec->items[*idx + 1u].is_fixed
                     && toupper((unsigned char)vec->items[*idx + 1u].text[5]) == 'D') {
-                char sname[32], sdtype[4], sflen[16], sitype[4], sdec[8], skws[128], sfpos[16];
+                char sname[32], sdtype[4], sflen[16], sitype[4], sdec[8], skws[512], sfpos[16];
                 const char *nl = vec->items[*idx + 1u].text;
                 fe_parse_fixed_slice(nl, 7u, 21u, sname, sizeof(sname));
                 fe_parse_fixed_slice(nl, 24u, 25u, sdtype, sizeof(sdtype));
@@ -7148,23 +7563,46 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                 fe_parse_fixed_slice(nl, 40u, 40u, sitype, sizeof(sitype));
                 fe_parse_fixed_slice(nl, 41u, 42u, sdec, sizeof(sdec));
                 fe_parse_fixed_slice(nl, 44u, 80u, skws, sizeof(skws));
-                if (sname[0] != '\0' && nf < 128u) {
-                    unsigned slen = (unsigned)strtoul(sflen, NULL, 10);
+                fe_collect_fixed_d_cont(vec, idx, skws, sizeof(skws));
+                if (sname[0] != '\0') {
+                    if (nf >= IBMI_STORE_MAX_FIELDS) {
+                        free(flds);
+                        return ibmi_ir_add_diag(fp->m, "RNF0099", 30, vec->items[*idx].line,
+                                                vec->items[*idx].file,
+                                                "Too many DS subfields (max %u)",
+                                                (unsigned)IBMI_STORE_MAX_FIELDS);
+                    }
+                    unsigned to_pos = (unsigned)strtoul(sflen, NULL, 10);
+                    unsigned slen = to_pos;
                     unsigned sdecv = (unsigned)strtoul(sdec, NULL, 10);
                     unsigned sfposv = (unsigned)strtoul(sfpos, NULL, 10);
+                    int has_from_to = (sfposv > 0u && to_pos >= sfposv);
                     const char *skp = skws;
-                    if (sfposv > 0u && slen >= sfposv) {
-                        slen = slen - sfposv + 1u;
+                    if (has_from_to) {
+                        slen = to_pos - sfposv + 1u;
                     }
                     memset(&flds[nf], 0, sizeof(flds[nf]));
                     fe_copy_upper(flds[nf].name, sizeof(flds[nf].name), sname);
                     flds[nf].line = vec->items[*idx].line;
                     flds[nf].pos_start = sfposv;
-                    if (fe_eq_ci(sitype, "I") || fe_eq_ci(sitype, "B")) {
+                    if (sfpos[0] == '\0' && sflen[0] == '\0' && sitype[0] == '\0'
+                            && sdec[0] == '\0' && !fe_kws_has_like(skws)) {
+                        const IbmiIrVar *exv = ibmi_ir_find_var(fp->m, fp->cur_proc, sname);
+                        if (exv != NULL && exv->type.kind != IBMI_IR_TY_VOID
+                                && exv->type.kind != IBMI_IR_TY_DS) {
+                            flds[nf].type = exv->type;
+                        } else {
+                            flds[nf].type.kind = IBMI_IR_TY_CHAR;
+                            flds[nf].type.length = 1u;
+                            flds[nf].is_untyped_default = 1u;
+                        }
+                    } else if (fe_eq_ci(sitype, "I") || fe_eq_ci(sitype, "B")) {
                         flds[nf].type.kind = IBMI_IR_TY_INT;
-                        flds[nf].type.digits = (fe_eq_ci(sitype, "B") && slen <= 2u) ? 5u
-                                             : (fe_eq_ci(sitype, "B") && slen <= 4u) ? 10u
-                                             : (slen ? slen : 10u);
+                        if (fe_eq_ci(sitype, "B")) {
+                            flds[nf].type.digits = (slen <= 2u) ? 4u : 9u;
+                        } else {
+                            flds[nf].type.digits = slen ? slen : 10u;
+                        }
                         flds[nf].type.length = flds[nf].type.digits;
                     } else if (fe_eq_ci(sitype, "U")) {
                         flds[nf].type.kind = IBMI_IR_TY_INT;
@@ -7183,6 +7621,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                         if (fe_unsupported(fp->m, vec->items[*idx].line, vec->items[*idx].file,
                                            "Fixed-format DS subfield FLOAT (type F) is not implemented "
                                            "(use --allow-unsupported to approximate as PACKED(15:4))") != 0) {
+                            free(flds);
                             return -1;
                         }
                         flds[nf].type.kind = IBMI_IR_TY_PACKED;
@@ -7192,6 +7631,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                         if (fe_unsupported(fp->m, vec->items[*idx].line, vec->items[*idx].file,
                                            "Fixed-format DS subfield Graphic/UCS-2/Object type (G/C/O) is not implemented "
                                            "(use --allow-unsupported to approximate as CHAR)") != 0) {
+                            free(flds);
                             return -1;
                         }
                         flds[nf].type.kind = IBMI_IR_TY_CHAR;
@@ -7219,7 +7659,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                         flds[nf].type.length = slen ? slen : 1u;
                     }
                     while (*skp != '\0') {
-                        char skw[32], sinner[128];
+                        char skw[32], sinner[256];
                         int has_sp = 0;
                         fe_skip_ws(&skp);
                         if (*skp == '\0') break;
@@ -7262,6 +7702,57 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                             }
                         }
                     }
+                    /* Fixed-form From..To with DIM(N): From..To is the ENTIRE array byte span,
+                     * so each element has byte size span / N (RPG IV RNF3320 if not divisible). */
+                    if (has_from_to && flds[nf].dim > 1u) {
+                        unsigned span = to_pos - sfposv + 1u;
+                        unsigned elem_bytes;
+                        if (span % flds[nf].dim != 0u) {
+                            int drc = ibmi_ir_add_diag(
+                                fp->m, "RNF3320", 30, vec->items[*idx].line, vec->items[*idx].file,
+                                "Subfield '%s' From..To span (%u) is not evenly divisible by DIM(%u)",
+                                flds[nf].name, span, flds[nf].dim);
+                            free(flds);
+                            return drc;
+                        }
+                        elem_bytes = span / flds[nf].dim;
+                        if (flds[nf].type.kind == IBMI_IR_TY_CHAR) {
+                            flds[nf].type.length = elem_bytes;
+                        } else if (flds[nf].type.kind == IBMI_IR_TY_VARCHAR) {
+                            flds[nf].type.length = elem_bytes > 2u ? elem_bytes - 2u : 1u;
+                        } else if (flds[nf].type.kind == IBMI_IR_TY_ZONED) {
+                            flds[nf].type.digits = elem_bytes;
+                        } else if (flds[nf].type.kind == IBMI_IR_TY_PACKED) {
+                            flds[nf].type.digits = elem_bytes * 2u - 1u;
+                        } else if (flds[nf].type.kind == IBMI_IR_TY_INT) {
+                            if (fe_eq_ci(sitype, "B")) {
+                                if (elem_bytes != 2u && elem_bytes != 4u) {
+                                    int drc = ibmi_ir_add_diag(
+                                        fp->m, "RNF3320", 30, vec->items[*idx].line, vec->items[*idx].file,
+                                        "Binary subfield '%s' element size %u must be 2 or 4 bytes",
+                                        flds[nf].name, elem_bytes);
+                                    free(flds);
+                                    return drc;
+                                }
+                                flds[nf].type.digits = (elem_bytes == 2u) ? 4u : 9u;
+                            } else {
+                                if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u && elem_bytes != 8u) {
+                                    int drc = ibmi_ir_add_diag(
+                                        fp->m, "RNF3320", 30, vec->items[*idx].line, vec->items[*idx].file,
+                                        "Integer subfield '%s' element size %u must be 1, 2, 4, or 8 bytes",
+                                        flds[nf].name, elem_bytes);
+                                    free(flds);
+                                    return drc;
+                                }
+                                flds[nf].type.digits = (elem_bytes == 1u) ? 3u
+                                                     : (elem_bytes == 2u) ? 5u
+                                                     : (elem_bytes == 4u) ? 10u : 20u;
+                            }
+                            flds[nf].type.length = flds[nf].type.digits;
+                        } else if (flds[nf].type.kind == IBMI_IR_TY_IND) {
+                            flds[nf].type.length = 1u;
+                        }
+                    }
                     nf++;
                 }
             }
@@ -7277,6 +7768,7 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                     ds_tmp.n_fields = total;
                 }
             }
+            free(flds);
             ds = fe_add_ds(fp, fp->cur_proc, &ds_tmp);
             if (ds == NULL) {
                 return ibmi_ir_add_diag(fp->m, "RNF0099", 40, st->line, st->file, "Too many data structures");
@@ -7310,6 +7802,15 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
         op_p = op_raw;
         (void)fe_read_word(&op_p, op, sizeof(op));
         fe_read_extenders(&op_p, &err_e, &half_h, &nolock_n);
+
+        /* Inline result field definition (cols 64-68 len, 69-70 dec) for non-extf2 opcodes */
+        if (op[0] != '\0' && res[0] != '\0'
+                && !fe_eq_ci(op, "EVAL") && !fe_eq_ci(op, "EVALR") && !fe_eq_ci(op, "CALLP")
+                && !fe_eq_ci(op, "IF") && !fe_eq_ci(op, "ELSEIF") && !fe_eq_ci(op, "WHEN")
+                && !fe_eq_ci(op, "DOW") && !fe_eq_ci(op, "DOU") && !fe_eq_ci(op, "FOR")
+                && !fe_eq_ci(op, "RETURN") && !fe_eq_ci(op, "CALL")) {
+            fe_define_inline_c_field(fp, line, res, st->line);
+        }
 
         /* Control-level / AN / OR conditioning in cols 7-8 (only SR doc tag is a safe no-op) */
         if (ctl_lvl[0] != '\0' && !fe_eq_ci(ctl_lvl, "SR")) {
@@ -7381,15 +7882,20 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             int need_2dig = 1;
             if (fe_eq_ci(op, "SETON") || fe_eq_ci(op, "SETOFF")) {
                 allow_hi = 1; allow_lo = 1; allow_eq = 1; need_2dig = 0;
-            } else if (fe_eq_ci(op, "TEST")) {
+            } else if (fe_eq_ci(op, "TEST") || fe_eq_ci(op, "CALL")) {
                 allow_lo = 1;
             } else if (fe_eq_ci(op, "READ") || fe_eq_ci(op, "READE") || fe_eq_ci(op, "READP")
                     || fe_eq_ci(op, "READPE") || fe_eq_ci(op, "READC")) {
                 allow_lo = 1; allow_eq = 1;
             } else if (fe_eq_ci(op, "CHAIN") || fe_eq_ci(op, "DELETE") || fe_eq_ci(op, "SETGT")) {
                 allow_hi = 1; allow_lo = 1;
-            } else if (fe_eq_ci(op, "SETLL")) {
+            } else if (fe_eq_ci(op, "SETLL") || fe_eq_ci(op, "LOOKUP") || fe_eq_ci(op, "COMP")
+                    || fe_eq_ci(op, "Z-ADD") || fe_eq_ci(op, "Z-SUB") || fe_eq_ci(op, "ADD")
+                    || fe_eq_ci(op, "SUB") || fe_eq_ci(op, "MULT") || fe_eq_ci(op, "DIV")
+                    || fe_eq_ci(op, "MOVE") || fe_eq_ci(op, "MOVEL") || fe_eq_ci(op, "MOVEA")) {
                 allow_hi = 1; allow_lo = 1; allow_eq = 1;
+            } else if (fe_eq_ci(op, "SCAN")) {
+                allow_lo = 1; allow_eq = 1;
             }
             if ((hi[0] != '\0' && (!allow_hi || (need_2dig && !(isdigit((unsigned char)hi[0]) && isdigit((unsigned char)hi[1])))))
                     || (lo[0] != '\0' && (!allow_lo || (need_2dig && !(isdigit((unsigned char)lo[0]) && isdigit((unsigned char)lo[1])))))
@@ -7402,21 +7908,31 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             }
         }
 
-        /* Collect extended-factor-2 continuation C-specs (cols 7-35 blank, cols 36-80 continuation) */
+        /* Collect extended-factor-2 continuation C-specs (cols 7-35 blank, or AND/OR in cols 26-35 with blank f1) */
         if (fe_eq_ci(op, "EVAL") || fe_eq_ci(op, "EVALR") || fe_eq_ci(op, "CALLP")
                 || fe_eq_ci(op, "IF") || fe_eq_ci(op, "ELSEIF") || fe_eq_ci(op, "WHEN")
                 || fe_eq_ci(op, "DOW") || fe_eq_ci(op, "DOU") || fe_eq_ci(op, "FOR")
                 || fe_eq_ci(op, "RETURN")) {
+            int is_cond_op = fe_eq_ci(op, "IF") || fe_eq_ci(op, "ELSEIF") || fe_eq_ci(op, "WHEN")
+                          || fe_eq_ci(op, "DOW") || fe_eq_ci(op, "DOU");
             while (*idx + 1u < vec->count && vec->items[*idx + 1u].is_fixed
                     && toupper((unsigned char)vec->items[*idx + 1u].text[5]) == 'C') {
                 char ccond[8], cf1[32], cop[32], cext[256];
                 const char *nl = vec->items[*idx + 1u].text;
+                int is_logic_cont;
                 fe_parse_fixed_slice(nl, 7u, 11u, ccond, sizeof(ccond));
                 fe_parse_fixed_slice(nl, 12u, 25u, cf1, sizeof(cf1));
                 fe_parse_fixed_slice(nl, 26u, 35u, cop, sizeof(cop));
-                if (ccond[0] != '\0' || cf1[0] != '\0' || cop[0] != '\0') break;
+                is_logic_cont = is_cond_op && (fe_eq_ci(cop, "AND") || fe_eq_ci(cop, "OR"));
+                if (ccond[0] != '\0' || cf1[0] != '\0' || (cop[0] != '\0' && !is_logic_cont)) break;
                 (*idx)++;
                 fe_parse_fixed_slice(nl, 36u, 80u, cext, sizeof(cext));
+                if (is_logic_cont) {
+                    size_t cl = strlen(extf2);
+                    if (cl + strlen(cop) + 2u < sizeof(extf2)) {
+                        snprintf(extf2 + cl, sizeof(extf2) - cl, " %s", cop);
+                    }
+                }
                 if (cext[0] != '\0') {
                     size_t cl = strlen(extf2);
                     if (cl > 0u && cl + 1u < sizeof(extf2)) {
@@ -7614,24 +8130,275 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             as->u.assign.rhs = fe_parse_full_expr(fp, rhs_s, st->file, st->line);
             if (as->u.assign.lhs == NULL || as->u.assign.rhs == NULL) return -1;
             (void)ibmi_ir_stmt_list_push(fp->m, emit_list, as);
+            if (hi[0] != '\0' || lo[0] != '\0' || eq[0] != '\0') {
+                int is_s = ibmi_ir_type_is_string(&as->u.assign.lhs->type);
+                char cond_s[96];
+                if (!is_s) {
+                    if (hi[0] != '\0') {
+                        snprintf(cond_s, sizeof(cond_s), "(%s) > 0", res);
+                        if (fe_emit_ind_assign_expr(fp, emit_list, hi, cond_s, st->file, st->line) != 0) return -1;
+                    }
+                    if (lo[0] != '\0') {
+                        snprintf(cond_s, sizeof(cond_s), "(%s) < 0", res);
+                        if (fe_emit_ind_assign_expr(fp, emit_list, lo, cond_s, st->file, st->line) != 0) return -1;
+                    }
+                    if (eq[0] != '\0') {
+                        snprintf(cond_s, sizeof(cond_s), "(%s) = 0", res);
+                        if (fe_emit_ind_assign_expr(fp, emit_list, eq, cond_s, st->file, st->line) != 0) return -1;
+                    }
+                } else if (eq[0] != '\0') {
+                    snprintf(cond_s, sizeof(cond_s), "(%s) = *BLANKS", res);
+                    if (fe_emit_ind_assign_expr(fp, emit_list, eq, cond_s, st->file, st->line) != 0) return -1;
+                }
+            }
             return 0;
         }
 
-        /* CALL 'PGM' [PLIST] + optional following PARM lines */
+        /* Fixed-format SCAN: Factor1=pattern, Factor2=source[:start], Result=pos (optional), Eq=found */
+        if (fe_eq_ci(op, "SCAN")) {
+            char src_part[128], start_part[64], scan_expr[320];
+            const char *col2 = NULL, *q = f2;
+            int inq = 0;
+            const IbmiIrVar *rv = (res[0] != '\0') ? ibmi_ir_find_var(fp->m, fp->cur_proc, res) : NULL;
+            while (*q != '\0') {
+                if (*q == '\'') inq = !inq;
+                else if (!inq && *q == ':') { col2 = q; break; }
+                q++;
+            }
+            if (col2 != NULL) {
+                size_t sl = (size_t)(col2 - f2);
+                if (sl >= sizeof(src_part)) sl = sizeof(src_part) - 1u;
+                memcpy(src_part, f2, sl); src_part[sl] = '\0';
+                fe_trim_inplace(src_part);
+                fe_copy_str(start_part, sizeof(start_part), col2 + 1);
+                fe_trim_inplace(start_part);
+                snprintf(scan_expr, sizeof(scan_expr), "%%SCAN(%s:%s:%s)", f1, src_part, start_part);
+            } else {
+                fe_copy_str(src_part, sizeof(src_part), f2);
+                fe_trim_inplace(src_part);
+                start_part[0] = '\0';
+                snprintf(scan_expr, sizeof(scan_expr), "%%SCAN(%s:%s)", f1, src_part);
+            }
+            if (res[0] != '\0' && rv != NULL && rv->dim > 0u) {
+                /* Array result: store all hit positions into res(1..dim) */
+                char tmp_pos[32], tmp_idx[32], step_expr[320], cond_expr[128], rhs_buf[128];
+                IbmiIrVar tv;
+                IbmiIrStmt *clr, *init_i, *init_p, *wloop, *as_el, *inc_i, *next_p;
+                snprintf(tmp_pos, sizeof(tmp_pos), "SCAN_P_%u", st->line);
+                snprintf(tmp_idx, sizeof(tmp_idx), "SCAN_I_%u", st->line);
+                memset(&tv, 0, sizeof(tv));
+                tv.type.kind = IBMI_IR_TY_INT; tv.type.digits = 10u; tv.type.length = 10u;
+                tv.param_idx = -1; tv.line = st->line;
+                fe_copy_str(tv.name, sizeof(tv.name), tmp_pos);
+                if (ibmi_ir_find_var(fp->m, fp->cur_proc, tmp_pos) == NULL) (void)fe_add_var(fp, fp->cur_proc, &tv);
+                fe_copy_str(tv.name, sizeof(tv.name), tmp_idx);
+                if (ibmi_ir_find_var(fp->m, fp->cur_proc, tmp_idx) == NULL) (void)fe_add_var(fp, fp->cur_proc, &tv);
+
+                clr = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*clr));
+                init_i = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*init_i));
+                init_p = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*init_p));
+                wloop = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*wloop));
+                as_el = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*as_el));
+                inc_i = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*inc_i));
+                next_p = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*next_p));
+                if (!clr || !init_i || !init_p || !wloop || !as_el || !inc_i || !next_p) return -1;
+
+                clr->kind = IBMI_IR_STMT_ASSIGN; clr->line = st->line; clr->file = st->file;
+                clr->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                clr->u.assign.lhs = fe_parse_full_expr(fp, res, st->file, st->line);
+                clr->u.assign.rhs = fe_parse_full_expr(fp, "0", st->file, st->line);
+
+                init_i->kind = IBMI_IR_STMT_ASSIGN; init_i->line = st->line; init_i->file = st->file;
+                init_i->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                init_i->u.assign.lhs = fe_parse_full_expr(fp, tmp_idx, st->file, st->line);
+                init_i->u.assign.rhs = fe_parse_full_expr(fp, "1", st->file, st->line);
+
+                init_p->kind = IBMI_IR_STMT_ASSIGN; init_p->line = st->line; init_p->file = st->file;
+                init_p->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                init_p->u.assign.lhs = fe_parse_full_expr(fp, tmp_pos, st->file, st->line);
+                init_p->u.assign.rhs = fe_parse_full_expr(fp, scan_expr, st->file, st->line);
+
+                snprintf(cond_expr, sizeof(cond_expr), "%s > 0 AND %s <= %u", tmp_pos, tmp_idx, rv->dim);
+                wloop->kind = IBMI_IR_STMT_DOW; wloop->line = st->line; wloop->file = st->file;
+                wloop->u.loop_s.cond = fe_parse_full_expr(fp, cond_expr, st->file, st->line);
+
+                snprintf(rhs_buf, sizeof(rhs_buf), "%s(%s)", res, tmp_idx);
+                as_el->kind = IBMI_IR_STMT_ASSIGN; as_el->line = st->line; as_el->file = st->file;
+                as_el->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                as_el->u.assign.lhs = fe_parse_full_expr(fp, rhs_buf, st->file, st->line);
+                as_el->u.assign.rhs = fe_parse_full_expr(fp, tmp_pos, st->file, st->line);
+
+                inc_i->kind = IBMI_IR_STMT_ASSIGN; inc_i->line = st->line; inc_i->file = st->file;
+                inc_i->u.assign.op = IBMI_IR_ASSIGN_ADD;
+                inc_i->u.assign.lhs = fe_parse_full_expr(fp, tmp_idx, st->file, st->line);
+                inc_i->u.assign.rhs = fe_parse_full_expr(fp, "1", st->file, st->line);
+
+                snprintf(step_expr, sizeof(step_expr), "%%SCAN(%s:%s:%s + 1)", f1, src_part, tmp_pos);
+                next_p->kind = IBMI_IR_STMT_ASSIGN; next_p->line = st->line; next_p->file = st->file;
+                next_p->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                next_p->u.assign.lhs = fe_parse_full_expr(fp, tmp_pos, st->file, st->line);
+                next_p->u.assign.rhs = fe_parse_full_expr(fp, step_expr, st->file, st->line);
+
+                if (!clr->u.assign.lhs || !clr->u.assign.rhs || !init_p->u.assign.rhs
+                        || !wloop->u.loop_s.cond || !as_el->u.assign.lhs || !next_p->u.assign.rhs) {
+                    return -1;
+                }
+                (void)ibmi_ir_stmt_list_push(fp->m, &wloop->u.loop_s.body, as_el);
+                (void)ibmi_ir_stmt_list_push(fp->m, &wloop->u.loop_s.body, inc_i);
+                (void)ibmi_ir_stmt_list_push(fp->m, &wloop->u.loop_s.body, next_p);
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, clr);
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, init_i);
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, init_p);
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, wloop);
+                if (eq[0] != '\0') {
+                    snprintf(rhs_buf, sizeof(rhs_buf), "%s(1) > 0", res);
+                    if (fe_emit_ind_assign_expr(fp, emit_list, eq, rhs_buf, st->file, st->line) != 0) return -1;
+                }
+            } else if (res[0] != '\0') {
+                IbmiIrStmt *as = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*as));
+                if (as == NULL) return -1;
+                as->kind = IBMI_IR_STMT_ASSIGN; as->line = st->line; as->file = st->file;
+                as->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                as->u.assign.lhs = fe_parse_full_expr(fp, res, st->file, st->line);
+                as->u.assign.rhs = fe_parse_full_expr(fp, scan_expr, st->file, st->line);
+                if (as->u.assign.lhs == NULL || as->u.assign.rhs == NULL) return -1;
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, as);
+                if (eq[0] != '\0') {
+                    char cond_s[96];
+                    snprintf(cond_s, sizeof(cond_s), "(%s) > 0", res);
+                    if (fe_emit_ind_assign_expr(fp, emit_list, eq, cond_s, st->file, st->line) != 0) return -1;
+                }
+            } else if (eq[0] != '\0') {
+                char cond_s[384];
+                snprintf(cond_s, sizeof(cond_s), "(%s) > 0", scan_expr);
+                if (fe_emit_ind_assign_expr(fp, emit_list, eq, cond_s, st->file, st->line) != 0) return -1;
+            }
+            return 0;
+        }
+
+        /* Fixed-format MOVEA[(P)]: Factor2 -> Result */
+        if (fe_eq_ci(op, "MOVEA")) {
+            const char *ep = strchr(op_raw, '(');
+            int has_pad = 0;
+            IbmiIrStmt *ms = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*ms));
+            if (ms == NULL) return -1;
+            if (ep != NULL) {
+                ep++;
+                while (*ep != '\0' && *ep != ')') {
+                    if (toupper((unsigned char)*ep) == 'P') has_pad = 1;
+                    ep++;
+                }
+            }
+            ms->kind = IBMI_IR_STMT_MOVEA;
+            ms->line = st->line;
+            ms->file = st->file;
+            ms->u.movea.pad_p = has_pad ? 1u : 0u;
+            ms->u.movea.src = fe_parse_full_expr(fp, f2, st->file, st->line);
+            ms->u.movea.dst = fe_parse_full_expr(fp, res, st->file, st->line);
+            if (ms->u.movea.src == NULL || ms->u.movea.dst == NULL) return -1;
+            (void)ibmi_ir_stmt_list_push(fp->m, emit_list, ms);
+            return 0;
+        }
+
+        /* Fixed-format COMP: Factor1 COMP Factor2 [HI] [LO] [EQ] */
+        if (fe_eq_ci(op, "COMP")) {
+            char cond_s[192];
+            if (hi[0] != '\0') {
+                snprintf(cond_s, sizeof(cond_s), "(%s) > (%s)", f1, f2);
+                if (fe_emit_ind_assign_expr(fp, emit_list, hi, cond_s, st->file, st->line) != 0) return -1;
+            }
+            if (lo[0] != '\0') {
+                snprintf(cond_s, sizeof(cond_s), "(%s) < (%s)", f1, f2);
+                if (fe_emit_ind_assign_expr(fp, emit_list, lo, cond_s, st->file, st->line) != 0) return -1;
+            }
+            if (eq[0] != '\0') {
+                snprintf(cond_s, sizeof(cond_s), "(%s) = (%s)", f1, f2);
+                if (fe_emit_ind_assign_expr(fp, emit_list, eq, cond_s, st->file, st->line) != 0) return -1;
+            }
+            return 0;
+        }
+
+        /* Fixed-format LOOKUP: Factor1 LOOKUP Arr[(Idx)] [HI] [LO] [EQ] */
+        if (fe_eq_ci(op, "LOOKUP")) {
+            char arr_name[64], idx_name[64], lk_expr[256];
+            const char *lp = strchr(f2, '(');
+            const char *bif = (hi[0] != '\0' && eq[0] != '\0') ? "%LOOKUPGE"
+                            : (lo[0] != '\0' && eq[0] != '\0') ? "%LOOKUPLE"
+                            : (hi[0] != '\0') ? "%LOOKUPGT"
+                            : (lo[0] != '\0') ? "%LOOKUPLT" : "%LOOKUP";
+            const char *hit_ind = eq[0] != '\0' ? eq : (hi[0] != '\0' ? hi : lo);
+            idx_name[0] = '\0';
+            if (lp != NULL) {
+                const char *rp = strchr(lp + 1, ')');
+                size_t al = (size_t)(lp - f2);
+                if (al >= sizeof(arr_name)) al = sizeof(arr_name) - 1u;
+                memcpy(arr_name, f2, al); arr_name[al] = '\0'; fe_trim_inplace(arr_name);
+                if (rp != NULL && rp > lp + 1) {
+                    size_t il = (size_t)(rp - (lp + 1));
+                    if (il >= sizeof(idx_name)) il = sizeof(idx_name) - 1u;
+                    memcpy(idx_name, lp + 1, il); idx_name[il] = '\0'; fe_trim_inplace(idx_name);
+                }
+            } else {
+                fe_copy_str(arr_name, sizeof(arr_name), f2);
+                fe_trim_inplace(arr_name);
+            }
+            if (idx_name[0] != '\0') {
+                IbmiIrStmt *as = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*as));
+                IbmiIrStmt *fix1 = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*fix1));
+                IbmiIrStmt *set1 = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*set1));
+                char cond_s[128];
+                if (!as || !fix1 || !set1) return -1;
+                snprintf(lk_expr, sizeof(lk_expr), "%s(%s:%s:%s)", bif, f1, arr_name, idx_name);
+                as->kind = IBMI_IR_STMT_ASSIGN; as->line = st->line; as->file = st->file;
+                as->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                as->u.assign.lhs = fe_parse_full_expr(fp, idx_name, st->file, st->line);
+                as->u.assign.rhs = fe_parse_full_expr(fp, lk_expr, st->file, st->line);
+                if (!as->u.assign.lhs || !as->u.assign.rhs) return -1;
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, as);
+                if (hit_ind[0] != '\0') {
+                    snprintf(cond_s, sizeof(cond_s), "(%s) > 0", idx_name);
+                    if (fe_emit_ind_assign_expr(fp, emit_list, hit_ind, cond_s, st->file, st->line) != 0) return -1;
+                }
+                /* On RPG IV, if indexed LOOKUP fails, index resets to 1 */
+                snprintf(cond_s, sizeof(cond_s), "(%s) = 0", idx_name);
+                fix1->kind = IBMI_IR_STMT_IF; fix1->line = st->line; fix1->file = st->file;
+                fix1->u.if_s.cond = fe_parse_full_expr(fp, cond_s, st->file, st->line);
+                set1->kind = IBMI_IR_STMT_ASSIGN; set1->line = st->line; set1->file = st->file;
+                set1->u.assign.op = IBMI_IR_ASSIGN_EQ;
+                set1->u.assign.lhs = fe_parse_full_expr(fp, idx_name, st->file, st->line);
+                set1->u.assign.rhs = fe_parse_full_expr(fp, "1", st->file, st->line);
+                if (!fix1->u.if_s.cond || !set1->u.assign.lhs || !set1->u.assign.rhs) return -1;
+                (void)ibmi_ir_stmt_list_push(fp->m, &fix1->u.if_s.then_body, set1);
+                (void)ibmi_ir_stmt_list_push(fp->m, emit_list, fix1);
+            } else if (hit_ind[0] != '\0') {
+                snprintf(lk_expr, sizeof(lk_expr), "%s(%s:%s) > 0", bif, f1, arr_name);
+                if (fe_emit_ind_assign_expr(fp, emit_list, hit_ind, lk_expr, st->file, st->line) != 0) return -1;
+            }
+            return 0;
+        }
+
+        /* CALL 'PGM' / CALL VARPGM [PLIST] + optional following PARM lines */
         if (fe_eq_ci(op, "CALL")) {
             IbmiIrStmt *cs = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*cs));
             IbmiIrExpr *args[16];
             size_t na = 0u;
-            char pgm[64];
             if (cs == NULL) return -1;
-            fe_copy_str(pgm, sizeof(pgm), f2);
-            fe_strip_quotes(pgm);
             cs->kind = IBMI_IR_STMT_CALL;
             cs->line = st->line;
             cs->file = st->file;
             cs->u.call.is_dynamic_pgm = 1u;
             cs->u.call.err_ext = err_e;
-            fe_copy_upper(cs->u.call.callee, sizeof(cs->u.call.callee), pgm);
+            if (f2[0] == '\'') {
+                char pgm[64];
+                fe_copy_str(pgm, sizeof(pgm), f2);
+                fe_strip_quotes(pgm);
+                fe_copy_upper(cs->u.call.callee, sizeof(cs->u.call.callee), pgm);
+                cs->u.call.pgm_expr = NULL;
+            } else if (f2[0] != '\0') {
+                cs->u.call.pgm_expr = fe_parse_full_expr(fp, f2, st->file, st->line);
+                if (cs->u.call.pgm_expr == NULL) return -1;
+                cs->u.call.callee[0] = '\0';
+            }
             if (res[0] != '\0') {
                 size_t pi, pj;
                 int found_pl = 0;
@@ -7687,6 +8454,9 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                 cs->u.call.n_args = na;
             }
             (void)ibmi_ir_stmt_list_push(fp->m, emit_list, cs);
+            if (lo[0] != '\0') {
+                if (fe_emit_ind_assign_expr(fp, emit_list, lo, "%ERROR()", st->file, st->line) != 0) return -1;
+            }
             return 0;
         }
 
@@ -7747,6 +8517,9 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
             cs->file = st->file;
             cs->u.cmt.err_ext = err_e;
             (void)ibmi_ir_stmt_list_push(fp->m, emit_list, cs);
+            if (lo[0] != '\0') {
+                if (fe_emit_ind_assign_expr(fp, emit_list, lo, "%ERROR()", st->file, st->line) != 0) return -1;
+            }
             return 0;
         }
 
@@ -8131,9 +8904,115 @@ static int fe_handle_fixed_spec(FeParser *fp, const FeStmtVec *vec, size_t *idx,
                         *cur_list = &bstack[*bdepth - 1u].stmt->u.if_s.else_body;
                         return 0;
                     }
+                    if (fe_eq_ci(fkw, "ELSEIF")) {
+                        IbmiIrStmt *s;
+                        if (*bdepth == 0u || bstack[*bdepth - 1u].kind != FE_BLK_IF)
+                            return ibmi_ir_add_diag(fp->m, "RNF5177", 30, st->line, st->file, "ELSEIF without IF");
+                        s = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*s));
+                        if (s == NULL) return -1;
+                        s->kind = IBMI_IR_STMT_IF; s->line = st->line; s->file = st->file;
+                        s->u.if_s.cond = fe_parse_full_expr(fp, fp_p, st->file, st->line);
+                        if (s->u.if_s.cond == NULL) return -1;
+                        (void)ibmi_ir_stmt_list_push(fp->m, &bstack[*bdepth - 1u].stmt->u.if_s.else_body, s);
+                        bstack[*bdepth - 1u].stmt = s;
+                        *cur_list = &s->u.if_s.then_body;
+                        return 0;
+                    }
                     if (fe_eq_ci(fkw, "ENDIF")) {
                         if (*bdepth == 0u || bstack[*bdepth - 1u].kind != FE_BLK_IF)
                             return ibmi_ir_add_diag(fp->m, "RNF5177", 30, st->line, st->file, "ENDIF without IF");
+                        (*bdepth)--;
+                        *cur_list = bstack[*bdepth].cur_list;
+                        return 0;
+                    }
+                    if (fe_eq_ci(fkw, "FOR")) {
+                        char vname[IBMI_IR_MAX_NAME];
+                        const char *eq_pos, *to_pos = NULL, *by_pos = NULL, *scan;
+                        int is_downto = 0, paren = 0;
+                        char start_s[256], step_s[256], end_s[256];
+                        IbmiIrStmt *s;
+                        if (*bdepth >= 64u || fe_read_ident(&fp_p, vname, sizeof(vname)) != 0)
+                            return ibmi_ir_add_diag(fp->m, "RNF7030", 30, st->line, st->file, "FOR requires loop variable");
+                        fe_skip_ws(&fp_p);
+                        if (*fp_p != '=')
+                            return ibmi_ir_add_diag(fp->m, "RNF5001", 30, st->line, st->file, "Expected '=' in FOR statement");
+                        eq_pos = fp_p + 1;
+                        scan = eq_pos;
+                        while (*scan != '\0') {
+                            if (*scan == '(') paren++;
+                            else if (*scan == ')') paren--;
+                            else if (paren == 0 && (scan == eq_pos || !fe_is_id_char(scan[-1]))) {
+                                if (fe_starts_ci(scan, "DOWNTO") && !fe_is_id_char(scan[6])) {
+                                    to_pos = scan; is_downto = 1; break;
+                                }
+                                if (fe_starts_ci(scan, "TO") && !fe_is_id_char(scan[2])) {
+                                    to_pos = scan; is_downto = 0; break;
+                                }
+                                if (by_pos == NULL && fe_starts_ci(scan, "BY") && !fe_is_id_char(scan[2])) {
+                                    by_pos = scan;
+                                }
+                            }
+                            scan++;
+                        }
+                        if (to_pos == NULL)
+                            return ibmi_ir_add_diag(fp->m, "RNF5001", 30, st->line, st->file, "FOR statement requires TO or DOWNTO");
+                        {
+                            const char *s_end = by_pos != NULL ? by_pos : to_pos;
+                            size_t slen = (size_t)(s_end - eq_pos);
+                            if (slen >= sizeof(start_s)) slen = sizeof(start_s) - 1u;
+                            memcpy(start_s, eq_pos, slen); start_s[slen] = '\0'; fe_trim_inplace(start_s);
+                            if (by_pos != NULL) {
+                                size_t blen = (size_t)(to_pos - (by_pos + 2));
+                                if (blen >= sizeof(step_s)) blen = sizeof(step_s) - 1u;
+                                memcpy(step_s, by_pos + 2, blen); step_s[blen] = '\0'; fe_trim_inplace(step_s);
+                                fe_copy_str(end_s, sizeof(end_s), to_pos + (is_downto ? 6 : 2));
+                                fe_trim_inplace(end_s);
+                            } else {
+                                const char *after_to = to_pos + (is_downto ? 6 : 2);
+                                const char *ascan = after_to, *post_by = NULL;
+                                int aparen = 0;
+                                while (*ascan != '\0') {
+                                    if (*ascan == '(') aparen++;
+                                    else if (*ascan == ')') aparen--;
+                                    else if (aparen == 0 && (ascan == after_to || !fe_is_id_char(ascan[-1]))
+                                            && fe_starts_ci(ascan, "BY") && !fe_is_id_char(ascan[2])) {
+                                        post_by = ascan; break;
+                                    }
+                                    ascan++;
+                                }
+                                if (post_by != NULL) {
+                                    size_t elen = (size_t)(post_by - after_to);
+                                    if (elen >= sizeof(end_s)) elen = sizeof(end_s) - 1u;
+                                    memcpy(end_s, after_to, elen); end_s[elen] = '\0'; fe_trim_inplace(end_s);
+                                    fe_copy_str(step_s, sizeof(step_s), post_by + 2);
+                                    fe_trim_inplace(step_s);
+                                } else {
+                                    step_s[0] = '\0';
+                                    fe_copy_str(end_s, sizeof(end_s), after_to);
+                                    fe_trim_inplace(end_s);
+                                }
+                            }
+                        }
+                        s = (IbmiIrStmt *)ibmi_ir_alloc(fp->m, sizeof(*s));
+                        if (s == NULL) return -1;
+                        s->kind = IBMI_IR_STMT_FOR; s->line = st->line; s->file = st->file;
+                        s->u.for_s.var = fe_parse_full_expr(fp, vname, st->file, st->line);
+                        s->u.for_s.start = fe_parse_full_expr(fp, start_s, st->file, st->line);
+                        s->u.for_s.step = step_s[0] ? fe_parse_full_expr(fp, step_s, st->file, st->line) : NULL;
+                        s->u.for_s.end = fe_parse_full_expr(fp, end_s, st->file, st->line);
+                        s->u.for_s.is_downto = (uint8_t)is_downto;
+                        if (s->u.for_s.var == NULL || s->u.for_s.start == NULL || s->u.for_s.end == NULL
+                                || (step_s[0] && s->u.for_s.step == NULL)) return -1;
+                        (void)ibmi_ir_stmt_list_push(fp->m, *cur_list, s);
+                        bstack[*bdepth].kind = FE_BLK_FOR; bstack[*bdepth].stmt = s;
+                        bstack[*bdepth].cur_list = *cur_list; bstack[*bdepth].line = st->line;
+                        (*bdepth)++;
+                        *cur_list = &s->u.for_s.body;
+                        return 0;
+                    }
+                    if (fe_eq_ci(fkw, "ENDFOR")) {
+                        if (*bdepth == 0u || bstack[*bdepth - 1u].kind != FE_BLK_FOR)
+                            return ibmi_ir_add_diag(fp->m, "RNF5177", 30, st->line, st->file, "ENDFOR without matching FOR");
                         (*bdepth)--;
                         *cur_list = bstack[*bdepth].cur_list;
                         return 0;
@@ -9389,9 +10268,56 @@ static void fe_prescan_procs(FeParser *fp, const FeStmtVec *vec)
                         && ibmi_ir_find_proc(fp->m, pname) == NULL
                         && fp->m->n_procs < IBMI_IR_MAX_PROCS) {
                     IbmiIrProc *pr = &fp->m->procs[fp->m->n_procs++];
+                    size_t j;
                     memset(pr, 0, sizeof(*pr));
                     fe_copy_upper(pr->name, sizeof(pr->name), pname);
                     pr->line = vec->items[i].line;
+                    for (j = i + 1u; j < vec->count; j++) {
+                        const char *np = vec->items[j].text;
+                        if (vec->items[j].is_fixed && toupper((unsigned char)np[5]) == 'P') {
+                            char be2[4];
+                            fe_parse_fixed_slice(np, 24u, 24u, be2, sizeof(be2));
+                            if (fe_eq_ci(be2, "E") || fe_eq_ci(be2, "B")) break;
+                        }
+                        if (vec->items[j].is_fixed && toupper((unsigned char)np[5]) == 'D') {
+                            char dt[4];
+                            fe_parse_fixed_slice(np, 24u, 25u, dt, sizeof(dt));
+                            if (fe_eq_ci(dt, "PI")) {
+                                char flen[16], itype[4], dec[8], kws[256];
+                                size_t saved_dc = fp->m->diag_count;
+                                size_t saved_ec = fp->m->error_count;
+                                fe_parse_fixed_slice(np, 33u, 39u, flen, sizeof(flen));
+                                fe_parse_fixed_slice(np, 40u, 40u, itype, sizeof(itype));
+                                fe_parse_fixed_slice(np, 41u, 42u, dec, sizeof(dec));
+                                fe_parse_fixed_slice(np, 44u, 80u, kws, sizeof(kws));
+                                if (fe_fixed_d_make_type(fp, flen, itype, dec, kws,
+                                                         vec->items[j].file, vec->items[j].line,
+                                                         &pr->ret_type) != 0) {
+                                    memset(&pr->ret_type, 0, sizeof(pr->ret_type));
+                                }
+                                fp->m->diag_count = saved_dc;
+                                fp->m->error_count = saved_ec;
+                                break;
+                            }
+                        }
+                        if (!vec->items[j].is_fixed) {
+                            char nkw[32], piname[IBMI_IR_MAX_NAME];
+                            if (fe_read_word(&np, nkw, sizeof(nkw)) == 0) {
+                                if (fe_eq_ci(nkw, "END-PROC") || fe_eq_ci(nkw, "DCL-PROC")) break;
+                                if (fe_eq_ci(nkw, "DCL-PI") && fe_read_word(&np, piname, sizeof(piname)) == 0) {
+                                    size_t saved_dc = fp->m->diag_count;
+                                    size_t saved_ec = fp->m->error_count;
+                                    if (fe_parse_type(fp, &np, vec->items[j].file,
+                                                      vec->items[j].line, &pr->ret_type) != 0) {
+                                        memset(&pr->ret_type, 0, sizeof(pr->ret_type));
+                                    }
+                                    fp->m->diag_count = saved_dc;
+                                    fp->m->error_count = saved_ec;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             continue;
@@ -9402,23 +10328,52 @@ static void fe_prescan_procs(FeParser *fp, const FeStmtVec *vec)
         if (fp->m->n_procs >= IBMI_IR_MAX_PROCS) break;
         {
             IbmiIrProc *pr = &fp->m->procs[fp->m->n_procs++];
+            size_t j;
             memset(pr, 0, sizeof(*pr));
             fe_copy_upper(pr->name, sizeof(pr->name), pname);
             pr->line = vec->items[i].line;
-            /* Peek next statement for dcl-pi return type (speculative: never record diagnostics here) */
-            if (i + 1u < vec->count && !vec->items[i + 1u].is_fixed) {
-                const char *np = vec->items[i + 1u].text;
-                char nkw[32], piname[IBMI_IR_MAX_NAME];
-                if (fe_read_word(&np, nkw, sizeof(nkw)) == 0 && fe_eq_ci(nkw, "DCL-PI")) {
-                    if (fe_read_word(&np, piname, sizeof(piname)) == 0) {
-                        size_t saved_dc = fp->m->diag_count;
-                        size_t saved_ec = fp->m->error_count;
-                        if (fe_parse_type(fp, &np, vec->items[i + 1u].file,
-                                          vec->items[i + 1u].line, &pr->ret_type) != 0) {
-                            memset(&pr->ret_type, 0, sizeof(pr->ret_type));
+            /* Scan forward inside this DCL-PROC for its DCL-PI return type (speculative) */
+            for (j = i + 1u; j < vec->count; j++) {
+                const char *np = vec->items[j].text;
+                if (vec->items[j].is_fixed) {
+                    if (toupper((unsigned char)np[5]) == 'D') {
+                        char dt[4];
+                        fe_parse_fixed_slice(np, 24u, 25u, dt, sizeof(dt));
+                        if (fe_eq_ci(dt, "PI")) {
+                            char flen[16], itype[4], dec[8], kws[256];
+                            size_t saved_dc = fp->m->diag_count;
+                            size_t saved_ec = fp->m->error_count;
+                            fe_parse_fixed_slice(np, 33u, 39u, flen, sizeof(flen));
+                            fe_parse_fixed_slice(np, 40u, 40u, itype, sizeof(itype));
+                            fe_parse_fixed_slice(np, 41u, 42u, dec, sizeof(dec));
+                            fe_parse_fixed_slice(np, 44u, 80u, kws, sizeof(kws));
+                            if (fe_fixed_d_make_type(fp, flen, itype, dec, kws,
+                                                     vec->items[j].file, vec->items[j].line,
+                                                     &pr->ret_type) != 0) {
+                                memset(&pr->ret_type, 0, sizeof(pr->ret_type));
+                            }
+                            fp->m->diag_count = saved_dc;
+                            fp->m->error_count = saved_ec;
+                            break;
                         }
-                        fp->m->diag_count = saved_dc;
-                        fp->m->error_count = saved_ec;
+                    }
+                    continue;
+                }
+                {
+                    char nkw[32], piname[IBMI_IR_MAX_NAME];
+                    if (fe_read_word(&np, nkw, sizeof(nkw)) == 0) {
+                        if (fe_eq_ci(nkw, "END-PROC") || fe_eq_ci(nkw, "DCL-PROC")) break;
+                        if (fe_eq_ci(nkw, "DCL-PI") && fe_read_word(&np, piname, sizeof(piname)) == 0) {
+                            size_t saved_dc = fp->m->diag_count;
+                            size_t saved_ec = fp->m->error_count;
+                            if (fe_parse_type(fp, &np, vec->items[j].file,
+                                              vec->items[j].line, &pr->ret_type) != 0) {
+                                memset(&pr->ret_type, 0, sizeof(pr->ret_type));
+                            }
+                            fp->m->diag_count = saved_dc;
+                            fp->m->error_count = saved_ec;
+                            break;
+                        }
                     }
                 }
             }
@@ -9461,6 +10416,7 @@ static int fe_prescan_fixed_lists(FeParser *fp, const FeStmtVec *vec)
                 i++;
                 fe_parse_fixed_slice(vec->items[i].text, 50u, 63u, nres, sizeof(nres));
                 if (nres[0] != '\0') {
+                    fe_define_inline_c_field(fp, vec->items[i].text, nres, vec->items[i].line);
                     if (kl->n_fields >= 16u) {
                         return ibmi_ir_add_diag(fp->m, "RNF7499", 30, vec->items[i].line,
                                                 vec->items[i].file,
@@ -9489,6 +10445,7 @@ static int fe_prescan_fixed_lists(FeParser *fp, const FeStmtVec *vec)
                 i++;
                 fe_parse_fixed_slice(vec->items[i].text, 50u, 63u, nres, sizeof(nres));
                 if (nres[0] != '\0') {
+                    fe_define_inline_c_field(fp, vec->items[i].text, nres, vec->items[i].line);
                     if (pl->n_params >= 16u) {
                         return ibmi_ir_add_diag(fp->m, "RNF7499", 30, vec->items[i].line,
                                                 vec->items[i].file,
@@ -9501,6 +10458,117 @@ static int fe_prescan_fixed_lists(FeParser *fp, const FeStmtVec *vec)
         }
     }
     return 0;
+}
+
+static void fe_refresh_expr_call_types(const IbmiIrModule *m, IbmiIrExpr *e)
+{
+    size_t i;
+    if (e == NULL) return;
+    switch (e->kind) {
+    case IBMI_IR_EXPR_CALL: {
+        const IbmiIrProc *pr = ibmi_ir_find_proc(m, e->u.call.callee);
+        if (pr != NULL && e->type.kind == IBMI_IR_TY_VOID && pr->ret_type.kind != IBMI_IR_TY_VOID) {
+            e->type = pr->ret_type;
+        }
+        for (i = 0u; i < e->u.call.n_args; i++) {
+            fe_refresh_expr_call_types(m, e->u.call.args[i]);
+        }
+        break;
+    }
+    case IBMI_IR_EXPR_UNARY:
+        fe_refresh_expr_call_types(m, e->u.unary.operand);
+        break;
+    case IBMI_IR_EXPR_BINARY:
+        fe_refresh_expr_call_types(m, e->u.binary.lhs);
+        fe_refresh_expr_call_types(m, e->u.binary.rhs);
+        break;
+    case IBMI_IR_EXPR_BIF:
+        for (i = 0u; i < e->u.bif.n_args; i++) {
+            fe_refresh_expr_call_types(m, e->u.bif.args[i]);
+        }
+        break;
+    case IBMI_IR_EXPR_VAR:
+        fe_refresh_expr_call_types(m, e->u.var.index);
+        fe_refresh_expr_call_types(m, e->u.var.field_index);
+        for (i = 0u; i < e->u.var.n_sub_fields; i++) {
+            fe_refresh_expr_call_types(m, e->u.var.sub_indices[i]);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void fe_refresh_stmt_list_call_types(const IbmiIrModule *m, IbmiIrStmtList *list)
+{
+    size_t i, j;
+    if (list == NULL) return;
+    for (i = 0u; i < list->count; i++) {
+        IbmiIrStmt *s = list->items[i];
+        if (s == NULL) continue;
+        switch (s->kind) {
+        case IBMI_IR_STMT_ASSIGN:
+            fe_refresh_expr_call_types(m, s->u.assign.lhs);
+            fe_refresh_expr_call_types(m, s->u.assign.rhs);
+            break;
+        case IBMI_IR_STMT_IF:
+            fe_refresh_expr_call_types(m, s->u.if_s.cond);
+            fe_refresh_stmt_list_call_types(m, &s->u.if_s.then_body);
+            fe_refresh_stmt_list_call_types(m, &s->u.if_s.else_body);
+            break;
+        case IBMI_IR_STMT_SELECT:
+            for (j = 0u; j < s->u.select_s.n_whens; j++) {
+                fe_refresh_expr_call_types(m, s->u.select_s.whens[j].cond);
+                fe_refresh_stmt_list_call_types(m, &s->u.select_s.whens[j].body);
+            }
+            fe_refresh_stmt_list_call_types(m, &s->u.select_s.other_body);
+            break;
+        case IBMI_IR_STMT_DOW:
+        case IBMI_IR_STMT_DOU:
+            fe_refresh_expr_call_types(m, s->u.loop_s.cond);
+            fe_refresh_stmt_list_call_types(m, &s->u.loop_s.body);
+            break;
+        case IBMI_IR_STMT_FOR:
+            fe_refresh_expr_call_types(m, s->u.for_s.start);
+            fe_refresh_expr_call_types(m, s->u.for_s.end);
+            fe_refresh_expr_call_types(m, s->u.for_s.step);
+            fe_refresh_stmt_list_call_types(m, &s->u.for_s.body);
+            break;
+        case IBMI_IR_STMT_MONITOR:
+            fe_refresh_stmt_list_call_types(m, &s->u.monitor.try_body);
+            for (j = 0u; j < s->u.monitor.n_handlers; j++) {
+                fe_refresh_stmt_list_call_types(m, &s->u.monitor.handlers[j].body);
+            }
+            break;
+        case IBMI_IR_STMT_CALL:
+            for (j = 0u; j < s->u.call.n_args; j++) {
+                fe_refresh_expr_call_types(m, s->u.call.args[j]);
+            }
+            break;
+        case IBMI_IR_STMT_RETURN:
+            fe_refresh_expr_call_types(m, s->u.ret.expr);
+            break;
+        case IBMI_IR_STMT_DSPLY:
+            fe_refresh_expr_call_types(m, s->u.dsply.expr);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void fe_refresh_all_call_types(IbmiIrModule *m)
+{
+    size_t i, j;
+    for (i = 0u; i < m->n_procs; i++) {
+        fe_refresh_stmt_list_call_types(m, &m->procs[i].body);
+        for (j = 0u; j < m->procs[i].n_subrs; j++) {
+            fe_refresh_stmt_list_call_types(m, &m->procs[i].subrs[j].body);
+        }
+    }
+    for (i = 0u; i < m->n_main_subrs; i++) {
+        fe_refresh_stmt_list_call_types(m, &m->main_subrs[i].body);
+    }
 }
 
 /* Resolve deferred forward LIKE(...) declarations across module & procedures. */
@@ -9653,6 +10721,9 @@ int ibmi_rpg_parse(const char *src_text, const IbmiRpgCompileOpts *opts,
     fe_vec_free(&vec);
     if (rc == 0) {
         rc = fe_resolve_all_likes(&fp);
+    }
+    if (rc == 0) {
+        fe_refresh_all_call_types(out_mod);
     }
 
     if (rc != 0 || out_mod->error_count > 0u) {

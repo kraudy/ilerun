@@ -6,6 +6,7 @@
  *   ibmilib runsql <lib_dir> <sql_file>
  *   ibmilib pgload <conninfo> <schema> <lib_dir_or_savf>
  *   ibmilib cl [--src-root <dir>] [--pg <conninfo>] [--pg-schema <schema>] <lib_dir> "<CL COMMAND>"
+ *   ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM [--arg HEX|str:TEXT|@FILE]* [--print-args]
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -41,7 +42,9 @@ static void print_usage(FILE *f)
           "  ibmilib runsql <lib_dir> <sql_file>\n"
           "  ibmilib pgload <conninfo> <schema> <lib_dir_or_savf>\n"
           "  ibmilib cl [--src-root <dir>] [--pg <conninfo>] [--pg-schema <schema>] "
-          "<lib_dir> \"<CL COMMAND>\"\n",
+          "<lib_dir> \"<CL COMMAND>\"\n"
+          "  ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM "
+          "[--arg HEX|str:TEXT|@FILE]* [--print-args]\n",
           f);
 }
 
@@ -104,6 +107,13 @@ static int cmd_rstlib(int argc, char **argv)
     printf("  *FILE(LF):   %zu\n", rep.lfs);
     printf("  *FILE(DSPF): %zu\n", rep.dspfs);
     printf("  *DTAARA:     %zu\n", rep.dtaaras);
+    if (rep.skipped > 0u) {
+        size_t wi;
+        printf("  skipped:     %zu\n", rep.skipped);
+        for (wi = 0u; wi < rep.warning_count; wi++) {
+            fprintf(stderr, "warning: %s\n", rep.warnings[wi]);
+        }
+    }
     return 0;
 }
 
@@ -491,12 +501,285 @@ static int cmd_cl(int argc, char **argv)
     return rc == 0 ? 0 : 1;
 }
 
+#define IBMILIB_CALL_MAX_ARGS 16u
+#define IBMILIB_CALL_MAX_ARG_BYTES 65536u
+
+static int parse_call_arg_spec(const char *spec, uint8_t **buf_out,
+                               size_t *len_out, char *err, size_t err_size)
+{
+    size_t slen, i;
+    uint8_t *buf;
+
+    *buf_out = NULL;
+    *len_out = 0u;
+    if (spec == NULL) {
+        snprintf(err, err_size, "NULL --arg value");
+        return -1;
+    }
+    if (spec[0] == '@' && spec[1] != '\0') {
+        FILE *f = fopen(spec + 1, "rb");
+        long end;
+        size_t flen;
+        if (f == NULL) {
+            snprintf(err, err_size, "cannot open --arg file '%s': %s",
+                     spec + 1, strerror(errno));
+            return -1;
+        }
+        if (fseek(f, 0, SEEK_END) != 0 || (end = ftell(f)) <= 0
+                || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            snprintf(err, err_size, "--arg file '%s' is empty or unreadable", spec + 1);
+            return -1;
+        }
+        flen = (size_t)end;
+        if (flen > IBMILIB_CALL_MAX_ARG_BYTES) {
+            fclose(f);
+            snprintf(err, err_size, "--arg file '%s' exceeds %u bytes",
+                     spec + 1, IBMILIB_CALL_MAX_ARG_BYTES);
+            return -1;
+        }
+        buf = malloc(flen);
+        if (buf == NULL || fread(buf, 1, flen, f) != flen) {
+            free(buf);
+            fclose(f);
+            snprintf(err, err_size, "failed reading --arg file '%s'", spec + 1);
+            return -1;
+        }
+        fclose(f);
+        *buf_out = buf;
+        *len_out = flen;
+        return 0;
+    }
+    if ((spec[0] == 's' || spec[0] == 'S')
+            && (spec[1] == 't' || spec[1] == 'T')
+            && (spec[2] == 'r' || spec[2] == 'R')
+            && spec[3] == ':') {
+        const char *txt = spec + 4;
+        slen = strlen(txt);
+        if (slen == 0u || slen > IBMILIB_CALL_MAX_ARG_BYTES) {
+            snprintf(err, err_size, "--arg str: must be 1..%u bytes",
+                     IBMILIB_CALL_MAX_ARG_BYTES);
+            return -1;
+        }
+        buf = malloc(slen + 1u);
+        if (buf == NULL) {
+            snprintf(err, err_size, "out of memory");
+            return -1;
+        }
+        memcpy(buf, txt, slen);
+        buf[slen] = '\0';
+        *buf_out = buf;
+        *len_out = slen;
+        return 0;
+    }
+    slen = strlen(spec);
+    if (slen == 0u || (slen & 1u) != 0u || slen > IBMILIB_CALL_MAX_ARG_BYTES * 2u) {
+        snprintf(err, err_size, "--arg must be even hex digits (2..%u), str:TEXT, or @FILE",
+                 IBMILIB_CALL_MAX_ARG_BYTES * 2u);
+        return -1;
+    }
+    buf = malloc(slen / 2u + 1u);
+    if (buf == NULL) {
+        snprintf(err, err_size, "out of memory");
+        return -1;
+    }
+    for (i = 0u; i < slen; i += 2u) {
+        unsigned int bv = 0u;
+        char hi = spec[i], lo = spec[i + 1u];
+        int ok_hi = isxdigit((unsigned char)hi);
+        int ok_lo = isxdigit((unsigned char)lo);
+        if (!ok_hi || !ok_lo || sscanf(spec + i, "%2x", &bv) != 1) {
+            free(buf);
+            snprintf(err, err_size, "invalid hex in --arg '%s'", spec);
+            return -1;
+        }
+        buf[i / 2u] = (uint8_t)bv;
+    }
+    buf[slen / 2u] = '\0';
+    *buf_out = buf;
+    *len_out = slen / 2u;
+    return 0;
+}
+
+static int cmd_call(int argc, char **argv)
+{
+    const char *libs[32];
+    size_t n_libs = 0u;
+    const char *curlib = NULL;
+    const char *pg_conninfo = NULL;
+    const char *pg_schema = NULL;
+    const char *user = NULL;
+    const char *pgm_spec = NULL;
+    const char *arg_specs[IBMILIB_CALL_MAX_ARGS];
+    size_t n_args = 0u;
+    int print_args = 0;
+    uint8_t *arg_bufs[IBMILIB_CALL_MAX_ARGS];
+    IbmiCallArg call_args[IBMILIB_CALL_MAX_ARGS];
+    IbmiJob job;
+    IbmiPgClient *pg = NULL;
+    char lib_buf[64], pgm_buf[256];
+    const char *lib_hint = NULL;
+    const char *pgm_name = NULL;
+    char err[512];
+    int i, rc = 1;
+    size_t k;
+
+    memset(arg_bufs, 0, sizeof(arg_bufs));
+    memset(call_args, 0, sizeof(call_args));
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
+            if (n_libs >= sizeof(libs) / sizeof(libs[0])) {
+                fprintf(stderr, "ibmilib call: too many --lib entries\n");
+                return 2;
+            }
+            libs[n_libs++] = argv[++i];
+        } else if (strcmp(argv[i], "--curlib") == 0 && i + 1 < argc) {
+            curlib = argv[++i];
+        } else if (strcmp(argv[i], "--pg") == 0 && i + 1 < argc) {
+            pg_conninfo = argv[++i];
+        } else if (strcmp(argv[i], "--pg-schema") == 0 && i + 1 < argc) {
+            pg_schema = argv[++i];
+        } else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) {
+            user = argv[++i];
+        } else if (strcmp(argv[i], "--arg") == 0 && i + 1 < argc) {
+            if (n_args >= IBMILIB_CALL_MAX_ARGS) {
+                fprintf(stderr, "ibmilib call: too many --arg entries (max %u)\n",
+                        IBMILIB_CALL_MAX_ARGS);
+                return 2;
+            }
+            arg_specs[n_args++] = argv[++i];
+        } else if (strcmp(argv[i], "--print-args") == 0) {
+            print_args = 1;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "ibmilib call: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else if (pgm_spec == NULL) {
+            pgm_spec = argv[i];
+        } else {
+            fprintf(stderr, "ibmilib call: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (pgm_spec == NULL || pgm_spec[0] == '\0') {
+        fprintf(stderr, "usage: ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM "
+                "[--arg HEX|str:TEXT|@FILE]* [--print-args]\n");
+        return 2;
+    }
+
+    for (k = 0u; k < n_args; k++) {
+        size_t alen = 0u;
+        err[0] = '\0';
+        if (parse_call_arg_spec(arg_specs[k], &arg_bufs[k], &alen,
+                                err, sizeof(err)) != 0) {
+            fprintf(stderr, "ibmilib call: %s\n", err);
+            for (k = 0u; k < IBMILIB_CALL_MAX_ARGS; k++) free(arg_bufs[k]);
+            return 2;
+        }
+        call_args[k].ptr = arg_bufs[k];
+        call_args[k].size = alen;
+        call_args[k].flags = IBMI_ARG_INOUT;
+    }
+
+    ibmi_job_init(&job);
+    if (user != NULL && user[0] != '\0') {
+        snprintf(job.user, sizeof(job.user), "%s", user);
+    }
+
+    for (k = 0u; k < n_libs; k++) {
+        const char *eq = strchr(libs[k], '=');
+        char lname[32];
+        size_t ll;
+        if (eq == NULL || eq == libs[k] || eq[1] == '\0') {
+            fprintf(stderr, "ibmilib call: --lib must be LIB=DIR (got '%s')\n", libs[k]);
+            rc = 2;
+            goto done;
+        }
+        ll = (size_t)(eq - libs[k]);
+        if (ll >= sizeof(lname)) {
+            fprintf(stderr, "ibmilib call: library name too long in '%s'\n", libs[k]);
+            rc = 2;
+            goto done;
+        }
+        memcpy(lname, libs[k], ll);
+        lname[ll] = '\0';
+        err[0] = '\0';
+        if (ibmi_job_add_lib(&job, libs[k], err, sizeof(err)) != 0) {
+            fprintf(stderr, "ibmilib call: %s\n", err[0] ? err : "failed adding library");
+            goto done;
+        }
+        if (curlib == NULL && k == 0u) {
+            ibmi_job_set_curlib(&job, lname);
+        }
+    }
+    if (curlib != NULL && curlib[0] != '\0') {
+        ibmi_job_set_curlib(&job, curlib);
+    }
+
+    if (pg_conninfo != NULL) {
+        err[0] = '\0';
+        if (ibmi_pg_connect(pg_conninfo, &pg, err, sizeof(err)) != 0) {
+            fprintf(stderr, "ibmilib call: PG connect failed: %s\n", err);
+            goto done;
+        }
+        ibmi_job_set_pg(&job, pg, pg_schema);
+    }
+
+    /* Split LIB/PGM unless pgm_spec is a direct .so filesystem path */
+    {
+        const char *slash = strchr(pgm_spec, '/');
+        int is_path = (strstr(pgm_spec, ".so") != NULL || pgm_spec[0] == '/'
+                       || pgm_spec[0] == '.');
+        if (!is_path && slash != NULL && slash != pgm_spec && slash[1] != '\0') {
+            size_t ll = (size_t)(slash - pgm_spec);
+            if (ll >= sizeof(lib_buf)) ll = sizeof(lib_buf) - 1u;
+            memcpy(lib_buf, pgm_spec, ll);
+            lib_buf[ll] = '\0';
+            snprintf(pgm_buf, sizeof(pgm_buf), "%s", slash + 1);
+            lib_hint = lib_buf;
+            pgm_name = pgm_buf;
+        } else {
+            pgm_name = pgm_spec;
+        }
+    }
+
+    err[0] = '\0';
+    if (ibmi_job_call_native(&job, lib_hint, pgm_name,
+                             n_args > 0u ? call_args : NULL, n_args,
+                             err, sizeof(err)) != 0) {
+        fprintf(stderr, "ibmilib call: %s\n", err[0] ? err : "native call failed");
+        goto done;
+    }
+
+    if (print_args) {
+        for (k = 0u; k < n_args; k++) {
+            size_t bi;
+            printf("arg[%zu]=", k);
+            for (bi = 0u; bi < call_args[k].size; bi++) {
+                printf("%02x", (unsigned)arg_bufs[k][bi]);
+            }
+            putchar('\n');
+        }
+    }
+    rc = 0;
+
+done:
+    ibmi_job_free(&job);
+    ibmi_pg_disconnect(pg);
+    for (k = 0u; k < IBMILIB_CALL_MAX_ARGS; k++) {
+        free(arg_bufs[k]);
+    }
+    return rc;
+}
+
 static const IbmiLibCmdSpec ibmilib_commands[] = {
     { "rstlib", "ibmilib rstlib <savf> <dest_dir>",                        cmd_rstlib },
     { "wrkobj", "ibmilib wrkobj <lib_dir_or_savf>",                        cmd_wrkobj },
     { "runsql", "ibmilib runsql <lib_dir> <sql_file>",                     cmd_runsql },
     { "pgload", "ibmilib pgload <conninfo> <schema> <lib_dir_or_savf>",    cmd_pgload },
     { "cl",     "ibmilib cl [--src-root <dir>] [--pg <conninfo>] [--pg-schema <schema>] <lib_dir> \"<CL COMMAND>\"", cmd_cl },
+    { "call",   "ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM [--arg HEX|str:TEXT|@FILE]* [--print-args]", cmd_call },
 };
 
 int main(int argc, char **argv)

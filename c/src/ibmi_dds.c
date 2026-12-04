@@ -1033,6 +1033,12 @@ static int parse_doc(const char *path, const char *data, size_t data_size,
             free(copy);
             return -1;
         }
+        /* Strip cols > 80 on fixed-column DDS source lines (change dates / comments) */
+        if (strlen(line_text) > 80u
+                && (line_text[5] == 'A' || line_text[5] == 'a')
+                && line_text[0] != 'A' && line_text[0] != 'a') {
+            line_text[80] = '\0';
+        }
         trimmed = line_text;
         strip_optional_indicator(&trimmed);
         while (*trimmed == ' ' || *trimmed == '\t' || *trimmed == '\r') {
@@ -1048,30 +1054,76 @@ static int parse_doc(const char *path, const char *data, size_t data_size,
                                  || trimmed[jlen - 1u] == '\r')) {
                 jlen--;
             }
-            if (jlen > 0u && (trimmed[jlen - 1u] == '-' || trimmed[jlen - 1u] == '+')
-                    && jlen < sizeof(joined_buf)) {
+            if (jlen > 0u && (trimmed[jlen - 1u] == '-' || trimmed[jlen - 1u] == '+')) {
+                if (jlen >= sizeof(joined_buf)) {
+                    set_error(err, err_size, path, line_number, "DDS continuation line is too long");
+                    free(copy);
+                    return -1;
+                }
                 memcpy(joined_buf, trimmed, jlen);
                 joined_buf[jlen] = '\0';
                 while (jlen > 0u
-                        && (joined_buf[jlen - 1u] == '-' || joined_buf[jlen - 1u] == '+')
-                        && cursor != NULL) {
+                        && (joined_buf[jlen - 1u] == '-' || joined_buf[jlen - 1u] == '+')) {
                     char cont_ch = joined_buf[--jlen];
-                    char *nline = cursor;
-                    char *nnl = strchr(cursor, '\n');
+                    int in_quote = 0;
+                    size_t qi;
+                    char *nline;
+                    char *nnl;
                     char *nt;
                     size_t nlen;
-                    if (nnl == NULL) {
-                        cursor = NULL;
-                    } else {
-                        *nnl = '\0';
-                        cursor = nnl + 1;
+                    int is_col_fmt = 0;
+
+                    for (qi = 0u; qi < jlen; qi++) {
+                        if (joined_buf[qi] == '\'') in_quote = !in_quote;
                     }
-                    line_number++;
-                    nt = nline;
-                    strip_optional_indicator(&nt);
-                    if (cont_ch == '+') {
-                        while (*nt == ' ' || *nt == '\t') nt++;
+                    joined_buf[jlen] = '\0';
+                    /* Fetch next non-comment DDS line */
+                    for (;;) {
+                        char *check_p;
+                        if (cursor == NULL) {
+                            set_error(err, err_size, path, line_number,
+                                      "DDS continuation has no next line");
+                            free(copy);
+                            return -1;
+                        }
+                        nline = cursor;
+                        nnl = strchr(cursor, '\n');
+                        if (nnl == NULL) {
+                            cursor = NULL;
+                        } else {
+                            *nnl = '\0';
+                            cursor = nnl + 1;
+                        }
+                        line_number++;
+                        nlen = strlen(nline);
+                        while (nlen > 0u && nline[nlen - 1u] == '\r') {
+                            nline[--nlen] = '\0';
+                        }
+                        if (nlen > 80u) {
+                            nlen = 80u;
+                            nline[nlen] = '\0';
+                        }
+                        /* Skip interleaved A* comment lines */
+                        check_p = nline;
+                        if (nlen >= 7u && (nline[5] == 'A' || nline[5] == 'a' || nline[5] == ' ')
+                                && nline[6] == '*') {
+                            continue;
+                        }
+                        while (*check_p == ' ' || *check_p == '\t') check_p++;
+                        if (*check_p == '*'
+                                || ((check_p[0] == 'A' || check_p[0] == 'a') && check_p[1] == '*')) {
+                            continue;
+                        }
+                        break;
+                    }
+                    is_col_fmt = (nlen >= 6u && (nline[5] == 'A' || nline[5] == 'a')
+                                  && nline[0] != 'A' && nline[0] != 'a');
+                    if (in_quote && cont_ch == '-' && is_col_fmt && nlen > 44u) {
+                        /* IBM i DDS '-': inside a quoted literal, continue at col 45 (index 44) */
+                        nt = nline + 44u;
                     } else {
+                        nt = nline;
+                        strip_optional_indicator(&nt);
                         while (*nt == ' ' || *nt == '\t') nt++;
                     }
                     nlen = strlen(nt);
@@ -1079,11 +1131,25 @@ static int parse_doc(const char *path, const char *data, size_t data_size,
                                          || nt[nlen - 1u] == '\r')) {
                         nlen--;
                     }
-                    if (jlen + nlen + 1u < sizeof(joined_buf)) {
-                        memcpy(joined_buf + jlen, nt, nlen);
-                        jlen += nlen;
-                        joined_buf[jlen] = '\0';
+                    /* Outside a string literal, ensure a separating space between tokens */
+                    if (!in_quote && jlen > 0u && joined_buf[jlen - 1u] != ' ' && nlen > 0u) {
+                        if (jlen + 1u >= sizeof(joined_buf)) {
+                            set_error(err, err_size, path, line_number,
+                                      "DDS continuation exceeds maximum line length");
+                            free(copy);
+                            return -1;
+                        }
+                        joined_buf[jlen++] = ' ';
                     }
+                    if (jlen + nlen + 1u >= sizeof(joined_buf)) {
+                        set_error(err, err_size, path, line_number,
+                                  "DDS continuation exceeds maximum line length");
+                        free(copy);
+                        return -1;
+                    }
+                    memcpy(joined_buf + jlen, nt, nlen);
+                    jlen += nlen;
+                    joined_buf[jlen] = '\0';
                 }
                 trimmed = joined_buf;
             }
@@ -1512,7 +1578,6 @@ static int parse_resolved_inner(const char *path, const char *const *ref_paths,
     char *data = NULL;
     size_t data_size = 0;
     DdsDoc doc;
-    IbmiStoreLayout parent;
     const char *const_refs[IBMI_STORE_MAX_REFS];
     size_t nrefs = 0, i, j;
     char parent_path[4096];
@@ -1667,48 +1732,58 @@ static int parse_resolved_inner(const char *path, const char *const *ref_paths,
         if (nrefs < IBMI_STORE_MAX_REFS) {
             const_refs[nrefs++] = path;
         }
-        if (parse_resolved(parent_path, const_refs, nrefs, depth + 1,
-                           first_record_only, &parent, err,
-                           err_size) != 0) {
-            return -1;
-        }
-        memset(out, 0, sizeof(*out));
-        strcpy(out->name, doc.name);
-        strcpy(out->format, doc.format);
-        strcpy(out->physical_file, doc.physical_file);
-        strcpy(out->dds_sha256, doc.digest);
-        out->logical = 1;
-        out->unique = doc.unique;
-        if (doc.field_count == 0u) {
-            out->record_length = parent.record_length;
-            out->field_count = parent.field_count;
-            memcpy(out->fields, parent.fields,
-                   parent.field_count * sizeof(parent.fields[0]));
-        } else {
-            /* Explicit LF subset field projection and/or RENAME(pf_field) */
-            for (i = 0u; i < doc.field_count; i++) {
-                const DdsField *df = &doc.fields[i];
-                const char *lookup = df->source_name[0] != '\0' ? df->source_name : df->name;
-                const IbmiStoreField *found = NULL;
-                for (j = 0u; j < parent.field_count; j++) {
-                    if (strcmp(parent.fields[j].name, lookup) == 0) {
-                        found = &parent.fields[j];
-                        break;
-                    }
-                }
-                if (found == NULL) {
-                    set_error(err, err_size, path, df->line,
-                              "logical file field not found in PFILE");
-                    return -1;
-                }
-                out->fields[i] = *found;
-                strcpy(out->fields[i].name, df->name);
-                strcpy(out->fields[i].source_name, df->source_name);
-                out->fields[i].line = df->line;
-                out->fields[i].offset = out->record_length;
-                out->record_length += out->fields[i].length;
+        {
+            IbmiStoreLayout *parent = (IbmiStoreLayout *)calloc(1u, sizeof(*parent));
+            if (parent == NULL) {
+                set_error(err, err_size, path, doc.record_line, "out of memory parsing PFILE");
+                return -1;
             }
-            out->field_count = doc.field_count;
+            if (parse_resolved(parent_path, const_refs, nrefs, depth + 1,
+                               first_record_only, parent, err,
+                               err_size) != 0) {
+                free(parent);
+                return -1;
+            }
+            memset(out, 0, sizeof(*out));
+            strcpy(out->name, doc.name);
+            strcpy(out->format, doc.format);
+            strcpy(out->physical_file, doc.physical_file);
+            strcpy(out->dds_sha256, doc.digest);
+            out->logical = 1;
+            out->unique = doc.unique;
+            if (doc.field_count == 0u) {
+                out->record_length = parent->record_length;
+                out->field_count = parent->field_count;
+                memcpy(out->fields, parent->fields,
+                       parent->field_count * sizeof(parent->fields[0]));
+            } else {
+                /* Explicit LF subset field projection and/or RENAME(pf_field) */
+                for (i = 0u; i < doc.field_count; i++) {
+                    const DdsField *df = &doc.fields[i];
+                    const char *lookup = df->source_name[0] != '\0' ? df->source_name : df->name;
+                    const IbmiStoreField *found = NULL;
+                    for (j = 0u; j < parent->field_count; j++) {
+                        if (strcmp(parent->fields[j].name, lookup) == 0) {
+                            found = &parent->fields[j];
+                            break;
+                        }
+                    }
+                    if (found == NULL) {
+                        set_error(err, err_size, path, df->line,
+                                  "logical file field not found in PFILE");
+                        free(parent);
+                        return -1;
+                    }
+                    out->fields[i] = *found;
+                    strcpy(out->fields[i].name, df->name);
+                    strcpy(out->fields[i].source_name, df->source_name);
+                    out->fields[i].line = df->line;
+                    out->fields[i].offset = out->record_length;
+                    out->record_length += out->fields[i].length;
+                }
+                out->field_count = doc.field_count;
+            }
+            free(parent);
         }
     } else {
         IbmiStoreField *ref_fields = NULL;
@@ -4068,19 +4143,52 @@ static int dsp_line_continues(const char *line, size_t len)
 
 static int dsp_append_continuation(char *logical, size_t *used,
                                    size_t cap, const char *physical,
-                                   size_t physical_len)
+                                   size_t physical_len,
+                                   int in_quote, char cont_ch)
 {
     const char *p = physical;
+    size_t eff_len = physical_len;
     size_t i;
-    if (physical_len >= 6 && physical[5] == 'A') {
-        p = physical + 6;
+    int is_col6_fmt = 0;
+
+    while (eff_len > 0 && (physical[eff_len - 1] == '\r')) {
+        eff_len--;
     }
-    while (*p == ' ' || *p == '\t') {
-        p++;
+    if (eff_len >= 6 && (physical[5] == 'A' || physical[5] == 'a')
+            && physical[0] != 'A' && physical[0] != 'a') {
+        is_col6_fmt = 1;
+        if (eff_len > 80) eff_len = 80;
+    } else if (eff_len >= 1 && (physical[0] == 'A' || physical[0] == 'a')
+               && (eff_len == 1 || physical[1] == ' ' || physical[1] == '\t')) {
+        if (eff_len > 75) eff_len = 75;
     }
-    i = strlen(p);
-    while (i > 0 && (p[i - 1] == '\r')) {
-        i--;
+
+    if (in_quote && cont_ch == '-' && is_col6_fmt && eff_len > 44) {
+        /* IBM i DDS '-': inside a quoted literal, continue at col 45 (index 44) */
+        p = physical + 44;
+        i = eff_len - 44;
+    } else {
+        if (is_col6_fmt) {
+            p = physical + 6;
+            i = eff_len - 6;
+        } else if (eff_len >= 1 && (physical[0] == 'A' || physical[0] == 'a')
+                   && (eff_len == 1 || physical[1] == ' ' || physical[1] == '\t')) {
+            p = physical + 1;
+            i = eff_len - 1;
+        } else {
+            p = physical;
+            i = eff_len;
+        }
+        while (i > 0 && (*p == ' ' || *p == '\t')) {
+            p++;
+            i--;
+        }
+    }
+    if (!in_quote && *used > 0 && logical[*used - 1] != ' ' && i > 0) {
+        if (*used + 1 >= cap) {
+            return -1;
+        }
+        logical[(*used)++] = ' ';
     }
     if (*used + i + 1 >= cap) {
         return -1;
@@ -4167,11 +4275,15 @@ int ibmi_dsp_parse_file(IbmiDspFile *out, const char *dds_path,
         if ((physical[0] == 'A' || physical[0] == 'a')
                 && (physical_len == 1 || physical[1] == ' ' || physical[1] == '*')
                 && physical_len + 5 < sizeof(logical)) {
+            if (physical_len > 75) physical_len = 75;
             memcpy(logical, "     ", 5);
-            memcpy(logical + 5, physical, physical_len + 1);
+            memcpy(logical + 5, physical, physical_len);
+            logical[5 + physical_len] = '\0';
             used = physical_len + 5;
         } else {
-            memcpy(logical, physical, physical_len + 1);
+            if (physical_len > 80) physical_len = 80;
+            memcpy(logical, physical, physical_len);
+            logical[physical_len] = '\0';
             used = physical_len;
         }
         if (used < 6
@@ -4184,6 +4296,7 @@ int ibmi_dsp_parse_file(IbmiDspFile *out, const char *dds_path,
             size_t next_len;
             size_t i = used;
             char cont_ch = 0;
+            int in_quote = 0;
             while (i > 0 && (logical[i - 1] == ' ' || logical[i - 1] == '\t'
                              || logical[i - 1] == '\r')) {
                 i--;
@@ -4191,14 +4304,8 @@ int ibmi_dsp_parse_file(IbmiDspFile *out, const char *dds_path,
             if (i > 0 && (logical[i - 1] == '-' || logical[i - 1] == '+')) {
                 cont_ch = logical[i - 1];
                 i--;
-                if (cont_ch == '+') {
-                    while (i > 0 && (logical[i - 1] == ' ' || logical[i - 1] == '\t')) {
-                        i--;
-                    }
-                    if (i + 1u < sizeof(logical)) {
-                        logical[i++] = ' ';
-                    }
-                } else {
+                in_quote = dsp_has_unclosed_quote(logical, i);
+                if (!in_quote) {
                     while (i > 0 && (logical[i - 1] == ' ' || logical[i - 1] == '\t')) {
                         i--;
                     }
@@ -4206,31 +4313,50 @@ int ibmi_dsp_parse_file(IbmiDspFile *out, const char *dds_path,
                 logical[i] = '\0';
                 used = i;
             } else if (dsp_has_unclosed_quote(logical, used)) {
+                in_quote = 1;
                 logical[i] = '\0';
                 used = i;
             } else {
                 break;
             }
-            if (cursor == NULL) {
-                set_error(err, err_size, dds_path, logical_line,
-                          "DDS continuation has no next line");
-                free(copy);
-                return -1;
+            for (;;) {
+                const char *cp;
+                if (cursor == NULL) {
+                    set_error(err, err_size, dds_path, logical_line,
+                              "DDS continuation has no next line");
+                    free(copy);
+                    return -1;
+                }
+                next = cursor;
+                newline = strchr(cursor, '\n');
+                if (newline == NULL) {
+                    cursor = NULL;
+                } else {
+                    *newline = '\0';
+                    cursor = newline + 1;
+                }
+                line_number++;
+                next_len = strlen(next);
+                while (next_len > 0 && next[next_len - 1] == '\r') {
+                    next[--next_len] = '\0';
+                }
+                /* Skip interleaved A* comment lines during continuation */
+                if (next_len >= 7
+                        && (next[5] == 'A' || next[5] == 'a' || next[5] == ' ')
+                        && next[6] == '*') {
+                    continue;
+                }
+                cp = next;
+                while (*cp == ' ' || *cp == '\t') cp++;
+                if (*cp == '*' || ((cp[0] == 'A' || cp[0] == 'a') && cp[1] == '*')) {
+                    continue;
+                }
+                break;
             }
-            next = cursor;
-            newline = strchr(cursor, '\n');
-            if (newline == NULL) {
-                cursor = NULL;
-            } else {
-                *newline = '\0';
-                cursor = newline + 1;
-            }
-            line_number++;
-            next_len = strlen(next);
             if (next_len >= DDS_LINE_MAX
                     || dsp_append_continuation(logical, &used,
                                                sizeof(logical), next,
-                                               next_len) != 0) {
+                                               next_len, in_quote, cont_ch) != 0) {
                 set_error(err, err_size, dds_path, line_number,
                           "DDS continuation line is too long");
                 free(copy);
