@@ -1289,6 +1289,14 @@ int ppc_obj_prepare_spec(const PpcObjPrepareSpec *spec,
                                         IBMI_RESOLVE_SRVPGM,
                                         &srv_data, &srv_size,
                                         NULL, 0, NULL, 0, err, err_len);
+            if (lrc > 0 && dep.library[0] != '\0') {
+                /* Support RSTLIB into a renamed library (e.g. COMPANY_SYS):
+                 * if the compile-time dep.library is not mounted, fall back to *LIBL. */
+                lrc = ibmi_libl_load_object(libl, NULL, dep.name,
+                                            IBMI_RESOLVE_SRVPGM,
+                                            &srv_data, &srv_size,
+                                            NULL, 0, NULL, 0, err, err_len);
+            }
             if (lrc > 0) {
                 continue;
             }
