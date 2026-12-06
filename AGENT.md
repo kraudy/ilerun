@@ -24,9 +24,9 @@ export IBMI_API_TOKEN="$(openssl rand -hex 24)"
 docker compose -f deploy/compose.ghcr.yml pull
 docker compose -f deploy/compose.ghcr.yml up -d
 
-# Health & readiness checks (bound to 127.0.0.1 by default)
-curl -sf http://127.0.0.1:8080/healthz
-curl -sf http://127.0.0.1:8080/readyz
+# Health check through Nginx (bound to 127.0.0.1 by default; backend /healthz & /readyz
+# are exposed directly on ibmitermd:8080 inside the container network and blocked at Nginx)
+curl -sf http://127.0.0.1:8080/nginx-healthz
 
 # Scale stateless runtime replicas independently of Nginx and PostgreSQL
 docker compose -f deploy/compose.ghcr.yml up -d --scale ibmi-runtime=3
@@ -121,9 +121,13 @@ c/build/ibmilib pgload "host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app passw
 c/build/ibmilib cl --src-root path/to/src /tmp/applib \
   "CRTSQLRPGI OBJ(APPLIB/SQL24OR) SRCSTMF('SQL24OR.pgm.sqlrpgle')"
 
-# Call a compiled native .pgm.so directly from the CLI (no daemon or C harness needed)
+# Call a compiled native .pgm.so or PowerPC-AS *PGM directly from the CLI
 c/build/ibmilib call --lib APPLIB=/tmp/applib --curlib APPLIB APPLIB/MYPGM \
   --arg str:"HELLO" --arg @/tmp/inbuf.bin --print-args
+
+# Run a 2-way (or 3-way with --ref) differential comparison between .pgm.so and *PGM
+c/build/ibmilib diff --lib APPLIB=/tmp/applib --curlib APPLIB \
+  --timestamp 2026-01-15-12.00.00.000000 --arg str:"HELLO" APPLIB/MYPGM
 ```
 
 ### 2C. Running the Stateless Server & Calling Programs over JSON RPC (`ibmitermd`)
@@ -153,7 +157,7 @@ curl -sf -X POST http://127.0.0.1:8080/api/sql \
   -d '{"sql": "SELECT ID, AMT, CODE FROM APPLIB/S24T ORDER BY ID"}'
 ```
 
-> **Security defaults:** WebSocket `/ws` requires the token via `Sec-WebSocket-Protocol: ibmi-auth.<TOKEN>` (or `ibmi-auth-b64u.<BASE64URL>`); query-string tokens are rejected with `401`. `/api/sql` executes read-only `SELECT` inside `BEGIN TRANSACTION READ ONLY` and rejects mutating `FINAL TABLE` and PostgreSQL system catalogs (`pg_*`, `information_schema`).
+> **Security defaults:** WebSocket `/ws` requires the token via `Sec-WebSocket-Protocol: ibmi-auth.<TOKEN>` (or `ibmi-auth-b64u.<BASE64URL>`); query-string tokens are rejected with `401`. In `--allow-unauthenticated-dev` mode, `ibmitermd` binds to `127.0.0.1` by default and validates `/ws` `Origin` and cross-origin `POST /api/*` `Content-Type`. Networked `/api/cl` and `/api/batch` confine file paths and disable host compiler commands (`CRTBNDC`/`CRTBNDRPG`/`CRTSQLRPGI`/etc.) unless `--enable-cl-build` (`IBMI_ENABLE_CL_BUILD=1`) is explicitly set. `/api/sql` executes `SELECT` inside `BEGIN TRANSACTION READ ONLY`, blocks PostgreSQL system catalogs (`pg_*`, `information_schema`) and internal metadata tables (`_ibmi_*`), rejects mutating `FINAL TABLE` queries, and supports `--sql-readonly` (`IBMI_SQL_READONLY=1`) to block all SQL DML/DDL over HTTP.
 
 ### 2D. Running Real IBM i `*PGM` / `.savf` Objects (`ppcrun`)
 

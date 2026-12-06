@@ -51,6 +51,16 @@ int ibmi_dec_packed_encode_i64(int64_t value, unsigned digits,
     }
     magnitude = value < 0
         ? (uint64_t)(-(value + 1)) + 1u : (uint64_t)value;
+    {
+        uint64_t limit = 1u;
+        unsigned di;
+        for (di = 0u; di < digits; di++) {
+            limit *= 10u;
+        }
+        if (magnitude >= limit) {
+            return -1;
+        }
+    }
     position = length * 2 - 2;
     sign = value < 0 ? 0xDu : 0xFu;
     memset(out, 0, out_size);

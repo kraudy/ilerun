@@ -1187,8 +1187,8 @@ static void test_5_with_hold_and_savepoint_guard(const TestCfg *cfg, const char 
     /* Must have fetched all 3 rows across in-loop COMMIT + handled -803 via SAVEPOINT! */
     CHECK(msgq_contains(&job.msgq, "FETCHED=3:DUP=-803"),
           "HOLDTX expected FETCHED=3:DUP=-803");
-    CHECK(db.savepoint_count == 1 && db.rollback_sp_count == 1 && db.release_sp_count == 1,
-          "expected SAVEPOINT/ROLLBACK TO/RELEASE (1/1/1), got %d/%d/%d",
+    CHECK(db.savepoint_count == 2 && db.rollback_sp_count == 1 && db.release_sp_count == 2,
+          "expected SAVEPOINT/ROLLBACK TO/RELEASE (2/1/2), got %d/%d/%d",
           db.savepoint_count, db.rollback_sp_count, db.release_sp_count);
     CHECK(db.tx_aborted == 0, "transaction must NOT be poisoned (25P02)");
 

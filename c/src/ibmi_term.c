@@ -2907,7 +2907,24 @@ static int ws_read_exact(int fd, uint8_t *buf, size_t len,
 {
     size_t got = 0;
     while (got < len) {
-        ssize_t n = read(fd, buf + got, len - got);
+        struct pollfd pfd;
+        int prc;
+        ssize_t n;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        prc = poll(&pfd, 1, 300000);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return term_error(err, err_size, "websocket poll failed: %s",
+                              strerror(errno));
+        }
+        if (prc == 0) {
+            return term_error(err, err_size, "websocket read idle timeout");
+        }
+        n = read(fd, buf + got, len - got);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

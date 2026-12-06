@@ -4910,13 +4910,15 @@ void ppc_sql_run_qsqroute_service(PpcMachine *machine, const PpcStub *stub,
             ppc_write_bytes(machine, sqlblk + 4, status, sizeof(status));
         } else if (strcmp(verb, "FETCH") == 0) {
             char cname[32];
+            char orient[16];
             PpcSqlCursor *cursor;
             size_t total_hv_len = 0;
             size_t k;
+            int has_row = 0;
             uint8_t host[SQL_MAX_RECLEN];
+            orient[0] = '\0';
             if (sql_peek_kw(p, "NEXT") || sql_peek_kw(p, "PRIOR")
                     || sql_peek_kw(p, "FIRST") || sql_peek_kw(p, "LAST")) {
-                char orient[16];
                 (void)sql_read_ident(&p, orient, sizeof(orient));
             }
             if (sql_peek_kw(p, "FROM")) {
@@ -4942,7 +4944,33 @@ void ppc_sql_run_qsqroute_service(PpcMachine *machine, const PpcStub *stub,
                 ppc_check_failure(machine, "QSQROUTE at 0x%llx: cursor %s is "
                                   "not open", (unsigned long long)site, cname);
             }
-            if (cursor->pos < cursor->row_count) {
+            if (orient[0] != '\0' && strcmp(orient, "FIRST") == 0) {
+                if (cursor->row_count > 0u) {
+                    cursor->pos = 0u;
+                    has_row = 1;
+                }
+            } else if (orient[0] != '\0' && strcmp(orient, "LAST") == 0) {
+                if (cursor->row_count > 0u) {
+                    cursor->pos = cursor->row_count - 1u;
+                    has_row = 1;
+                }
+            } else if (orient[0] != '\0' && strcmp(orient, "PRIOR") == 0) {
+                if (cursor->row_count > 0u && cursor->pos >= 2u) {
+                    cursor->pos = (cursor->pos > cursor->row_count)
+                                ? (cursor->row_count - 1u)
+                                : (cursor->pos - 2u);
+                    has_row = 1;
+                } else {
+                    cursor->pos = 0u;
+                    has_row = 0;
+                }
+            } else {
+                has_row = (cursor->pos < cursor->row_count);
+                if (!has_row && cursor->row_count > 0u) {
+                    cursor->pos = cursor->row_count + 1u;
+                }
+            }
+            if (has_row && cursor->pos < cursor->row_count) {
                 size_t encoded_len = 0;
                 const uint8_t *row_ptr =
                     cursor->rows + cursor->pos * cursor->row_stride;
@@ -4993,7 +5021,15 @@ void ppc_sql_run_qsqroute_service(PpcMachine *machine, const PpcStub *stub,
                 ppc_check_failure(machine, "%s", err);
             }
             put_be32(status, 1u);
-            if (tmp.row_count > 0u) {
+            if (tmp.row_count > 1u) {
+                static const uint8_t state_card[5] = {0xF2, 0xF1, 0xF0, 0xF0, 0xF0}; /* "21000" */
+                status[4] = 0xF0u;
+                status[5] = 0xF0u;
+                sql_build_sqlca(sqlca_out, -811, errp_route, 0u, 0u, 0u, state_card);
+                capture_call(machine, "QSQROUTE", args.target, 2, site);
+                ppc_write_bytes(machine, sqlblk + 4u, status, sizeof(status));
+                ppc_write_bytes(machine, sqlca, sqlca_out, sizeof(sqlca_out));
+            } else if (tmp.row_count == 1u) {
                 size_t encoded_len = 0;
                 if (sql_encode_row_to_host_slice(&tmp, tmp.rows,
                                                  &stmt.hostvars[n_in],

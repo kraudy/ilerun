@@ -13,20 +13,48 @@ spec:
     - Ingress
     - Egress
   ingress:
-    - ports:
+    - {{- if .Values.nginx.enabled }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "ibmi-runtime.nginxSelectorLabels" . | nindent 14 }}
+      ports:
+      {{- else }}
+      ports:
+      {{- end }}
         - protocol: TCP
           port: {{ .Values.service.ports.http }}
         - protocol: TCP
           port: {{ .Values.service.ports.ndjson }}
         - protocol: TCP
           port: {{ .Values.service.ports.tn5250 }}
+    {{- if .Values.nginx.enabled }}
+    # Allow in-cluster Prometheus scraping of :8080/metrics (Nginx blocks /metrics).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.ports.http }}
+    {{- end }}
   egress:
     - ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
-    - ports:
+    - {{- if .Values.networkPolicy.postgresCidr }}
+      to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.postgresCidr | quote }}
+      ports:
+      {{- else }}
+      ports:
+      {{- end }}
         - protocol: TCP
           port: {{ .Values.networkPolicy.postgresPort }}
 {{- if .Values.nginx.enabled }}

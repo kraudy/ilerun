@@ -3509,10 +3509,18 @@ IbmiStoreStatus ibmi_store_unlock(IbmiStore *s)
 IbmiStoreStatus ibmi_store_dump(IbmiStore *s,int fd)
 {
     static const char hex[]="0123456789abcdef";
-    char line[IBMI_STORE_MAX_RECORD_LENGTH*2+1]; uint64_t i;
+    char *line = NULL;
+    uint8_t *lf_buf = NULL;
+    uint64_t i;
     if(!s||s->indeterminate) return IBMI_STORE_NOT_OPEN;
+    line = (char *)malloc(IBMI_STORE_MAX_RECORD_LENGTH * 2u + 1u);
+    lf_buf = (uint8_t *)malloc(IBMI_STORE_MAX_RECORD_LENGTH);
+    if (!line || !lf_buf) {
+        free(line);
+        free(lf_buf);
+        return IBMI_STORE_IO_ERROR;
+    }
     for(i=0;i<s->record_count;i++) {
-        uint8_t lf_buf[IBMI_STORE_MAX_RECORD_LENGTH];
         const uint8_t *r;
         size_t j,n=s->layout.record_length; ssize_t wrote;
         if (s->deleted[i]) continue;
@@ -3525,8 +3533,14 @@ IbmiStoreStatus ibmi_store_dump(IbmiStore *s,int fd)
         }
         for(j=0;j<n;j++) { line[j*2]=hex[r[j]>>4]; line[j*2+1]=hex[r[j]&15]; }
         line[n*2]='\n'; wrote=write(fd,line,n*2+1);
-        if(wrote!=(ssize_t)(n*2+1)) return IBMI_STORE_IO_ERROR;
+        if(wrote!=(ssize_t)(n*2+1)) {
+            free(line);
+            free(lf_buf);
+            return IBMI_STORE_IO_ERROR;
+        }
     }
+    free(line);
+    free(lf_buf);
     return IBMI_STORE_OK;
 }
 const IbmiStoreLayout *ibmi_store_layout(const IbmiStore *s) { return s&&!s->indeterminate?&s->layout:NULL; }

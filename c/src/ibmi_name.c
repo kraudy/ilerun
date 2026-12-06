@@ -32,6 +32,7 @@
 #include "ibmi_name.h"
 #include "ebcdic_tables.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -77,6 +78,7 @@ static char ibmi_object_names[IBMI_OBJECT_MAX][32];
 static char ibmi_object_types[IBMI_OBJECT_MAX][16];
 static size_t ibmi_object_count = 14;
 static uint64_t ibmi_next_handle = IBMI_HANDLE_BASE + 15ull;
+static pthread_mutex_t ibmi_object_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int same_identity(const IbmiName *a, const IbmiName *b)
 {
@@ -86,54 +88,64 @@ static int same_identity(const IbmiName *a, const IbmiName *b)
 const IbmiObject *ibmi_object_by_handle(uint64_t handle)
 {
     size_t i;
+    const IbmiObject *found = NULL;
     if (handle < IBMI_HANDLE_BASE) {
         return NULL;
     }
+    (void)pthread_mutex_lock(&ibmi_object_mu);
     for (i = 0; i < ibmi_object_count; i++) {
         if (ibmi_objects[i].handle == handle) {
-            return &ibmi_objects[i];
+            found = &ibmi_objects[i];
+            break;
         }
     }
-    return NULL;
+    (void)pthread_mutex_unlock(&ibmi_object_mu);
+    return found;
 }
 
 const IbmiObject *ibmi_object_by_name(const char *name,
                                       const char *object_type)
 {
     size_t i;
+    const IbmiObject *found = NULL;
     if (name == NULL || object_type == NULL) {
         return NULL;
     }
+    (void)pthread_mutex_lock(&ibmi_object_mu);
     for (i = 0; i < ibmi_object_count; i++) {
         if (strcmp(ibmi_objects[i].identity.name, name) == 0
                 && strcmp(ibmi_objects[i].object_type, object_type) == 0) {
-            return &ibmi_objects[i];
+            found = &ibmi_objects[i];
+            break;
         }
     }
-    return NULL;
+    (void)pthread_mutex_unlock(&ibmi_object_mu);
+    return found;
 }
 
 uint64_t ibmi_handle_alloc(const char *name, IbmiNameType type,
                            const char *object_type)
 {
-    const IbmiObject *existing;
+    size_t i;
     IbmiObject *row;
+    uint64_t h = 0;
     if (name == NULL || name[0] == '\0' || object_type == NULL
             || object_type[0] == '\0') {
         return 0;
     }
-    existing = ibmi_object_by_name(name, object_type);
-    if (existing != NULL) {
-        if (existing->identity.type != type) {
-            return 0;
+    (void)pthread_mutex_lock(&ibmi_object_mu);
+    for (i = 0; i < ibmi_object_count; i++) {
+        if (strcmp(ibmi_objects[i].identity.name, name) == 0
+                && strcmp(ibmi_objects[i].object_type, object_type) == 0) {
+            h = (ibmi_objects[i].identity.type == type) ? ibmi_objects[i].handle : 0;
+            (void)pthread_mutex_unlock(&ibmi_object_mu);
+            return h;
         }
-        return existing->handle;
     }
-    if (ibmi_object_count >= IBMI_OBJECT_MAX) {
-        return 0;
-    }
-    if (strlen(name) >= sizeof(ibmi_object_names[0])
+    if (ibmi_object_count >= IBMI_OBJECT_MAX
+            || strlen(name) >= sizeof(ibmi_object_names[0])
             || strlen(object_type) >= sizeof(ibmi_object_types[0])) {
+        (void)pthread_mutex_unlock(&ibmi_object_mu);
         return 0;
     }
     memcpy(ibmi_object_names[ibmi_object_count], name, strlen(name) + 1);
@@ -145,7 +157,9 @@ uint64_t ibmi_handle_alloc(const char *name, IbmiNameType type,
     row->identity.type = type;
     row->object_type = ibmi_object_types[ibmi_object_count];
     ibmi_object_count++;
-    return row->handle;
+    h = row->handle;
+    (void)pthread_mutex_unlock(&ibmi_object_mu);
+    return h;
 }
 
 const IbmiName *ibmi_name_resolve(uint64_t address)

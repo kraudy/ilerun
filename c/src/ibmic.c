@@ -209,7 +209,11 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--srvpgm") == 0) {
             is_srvpgm = 1;
         } else if (strcmp(argv[i], "--lib-dir") == 0 && i + 1 < argc) {
-            if (n_lib_dirs < 32u) lib_dirs[n_lib_dirs++] = argv[++i];
+            if (n_lib_dirs >= 32u) {
+                fprintf(stderr, "ibmic: too many --lib-dir options (max 32)\n");
+                return 2;
+            }
+            lib_dirs[n_lib_dirs++] = argv[++i];
         } else if (strcmp(argv[i], "--src-root") == 0 && i + 1 < argc) {
             src_root = argv[++i];
         } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
@@ -217,7 +221,11 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--include-dir") == 0 && i + 1 < argc) {
             inc_dir = argv[++i];
         } else if (strcmp(argv[i], "--bndsrvpgm") == 0 && i + 1 < argc) {
-            if (n_bnd_srvpgms < 32u) bnd_srvpgms[n_bnd_srvpgms++] = argv[++i];
+            if (n_bnd_srvpgms >= 32u) {
+                fprintf(stderr, "ibmic: too many --bndsrvpgm options (max 32)\n");
+                return 2;
+            }
+            bnd_srvpgms[n_bnd_srvpgms++] = argv[++i];
         } else if (strcmp(argv[i], "--allow-unsupported") == 0) {
             allow_unsupported = 1;
         } else if (argv[i][0] == '-') {
@@ -360,18 +368,23 @@ int main(int argc, char **argv)
 
     /* Compile emitted C11 to native Linux .o or .so via fork()+execvp() */
     {
-        char tmpdir[64];
-        char gen_c[PATH_MAX];
+        char tmpdir[PATH_MAX];
+        char gen_c[PATH_MAX + 32];
         char default_out[PATH_MAX];
+        char soname_flag[PATH_MAX + 16];
+        char san_flag[128];
+        const char *tmp_base = getenv("TMPDIR");
+        const char *san_env = getenv("IBMI_CC_SANITIZE");
         const char *final_out = out_path;
         const char *cc = cc_path;
         const char *inc = resolve_include_dir(inc_dir);
         char inc_flag[PATH_MAX + 4];
-        char *cc_argv[96];
+        char *cc_argv[112];
         char rpath_bufs[32][PATH_MAX + 16];
         size_t ac = 0u, bi;
         int rc;
 
+        if (tmp_base == NULL || tmp_base[0] == '\0') tmp_base = "/tmp";
         if (cc == NULL || cc[0] == '\0') {
             cc = getenv("IBMI_CC");
             if (cc == NULL || cc[0] == '\0') cc = "cc";
@@ -380,7 +393,7 @@ int main(int argc, char **argv)
             derive_default_out(src_path, is_module, is_srvpgm, default_out, sizeof(default_out));
             final_out = default_out;
         }
-        snprintf(tmpdir, sizeof(tmpdir), "/tmp/ibmic_XXXXXX");
+        snprintf(tmpdir, sizeof(tmpdir), "%s/ibmic_XXXXXX", tmp_base);
         if (mkdtemp(tmpdir) == NULL) {
             fprintf(stderr, "ibmic: mkdtemp failed: %s\n", strerror(errno));
             free(c_code);
@@ -405,17 +418,33 @@ int main(int argc, char **argv)
         cc_argv[ac++] = (char *)"-fPIC";
         cc_argv[ac++] = (char *)"-Wall";
         cc_argv[ac++] = (char *)"-Wextra";
+        if (san_env != NULL && san_env[0] != '\0' && strlen(san_env) < 96u) {
+            snprintf(san_flag, sizeof(san_flag), "-fsanitize=%s", san_env);
+            cc_argv[ac++] = san_flag;
+            cc_argv[ac++] = (char *)"-fno-omit-frame-pointer";
+        }
         cc_argv[ac++] = inc_flag;
         if (is_module) {
             cc_argv[ac++] = (char *)"-c";
         } else {
             cc_argv[ac++] = (char *)"-shared";
+            if (is_srvpgm) {
+                const char *bn = strrchr(final_out, '/');
+                bn = (bn != NULL) ? bn + 1 : final_out;
+                if (bn[0] != '\0') {
+                    snprintf(soname_flag, sizeof(soname_flag), "-Wl,-soname,%s", bn);
+                    cc_argv[ac++] = soname_flag;
+                }
+            }
         }
         cc_argv[ac++] = (char *)"-o";
         cc_argv[ac++] = (char *)final_out;
         cc_argv[ac++] = gen_c;
         if (!is_module) {
-            for (bi = 0u; bi < n_bnd_srvpgms && ac + 3u < 96u; bi++) {
+            if (n_bnd_srvpgms > 0u) {
+                cc_argv[ac++] = (char *)"-Wl,-rpath,$ORIGIN";
+            }
+            for (bi = 0u; bi < n_bnd_srvpgms && ac + 3u < 112u; bi++) {
                 const char *sp = bnd_srvpgms[bi];
                 const char *sl = strrchr(sp, '/');
                 if (sl != NULL && sl > sp) {

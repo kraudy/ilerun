@@ -877,15 +877,17 @@ static void test_sql_blocklist_and_dec_truncation(void)
     CHECK(strstr(pg, "CAST(TRUNC(CAST(amt AS NUMERIC), 0) AS NUMERIC(7))") != NULL,
           "DECIMAL(AMT,7) uses TRUNC(..., 0): '%s'", pg);
 
-    /* Type-name positions CAST(x AS DECIMAL(5,2)) and x::DECIMAL(9,2) must NOT be rewritten */
+    /* CAST(x AS DECIMAL(p,s)) rewrites cleanly to Db2-truncating CAST(TRUNC(...));
+     * x::DECIMAL(9,2) stays unmangled. */
     nparams = 0u;
     CHECK(ibmi_pg_translate_select_sql(
               "SELECT CAST(AMT AS DECIMAL(5, 2)), AMT::DECIMAL(9, 2) FROM LEDGER WHERE ID = ?",
               "app", pg, sizeof(pg), &nparams, err, sizeof(err)) == 0,
           "translate CAST(... AS DECIMAL) and ::DECIMAL: %s", err);
     CHECK(nparams == 1u, "CAST/::DECIMAL nparams == 1 (got %zu)", nparams);
-    CHECK(strstr(pg, "TRUNC(") == NULL,
-          "CAST AS DECIMAL / ::DECIMAL not mangled by DEC() rewrite: '%s'", pg);
+    CHECK(strstr(pg, "CAST(TRUNC(CAST(amt AS NUMERIC), 2) AS NUMERIC(5, 2))") != NULL
+          && strstr(pg, "amt::decimal(9, 2)") != NULL,
+          "CAST AS DECIMAL truncates cleanly and ::DECIMAL stays unmangled: '%s'", pg);
 
     /* Forbidden default_schema (e.g. curlib=PG_CATALOG or information_schema) rejected */
     CHECK(ibmi_pg_translate_select_sql(
@@ -950,6 +952,9 @@ static void *s22_mock_exec(void *vctx, const char *sql)
         return r;
     }
     if (sql != NULL && (strcmp(sql, "ROLLBACK") == 0
+                        || strncmp(sql, "SAVEPOINT ", 10u) == 0
+                        || strncmp(sql, "RELEASE SAVEPOINT ", 18u) == 0
+                        || strncmp(sql, "ROLLBACK TO SAVEPOINT ", 22u) == 0
                         || strstr(sql, "RESET ALL") != NULL
                         || strstr(sql, "CLOSE ALL") != NULL
                         || strstr(sql, "pg_advisory_unlock_all") != NULL)) {

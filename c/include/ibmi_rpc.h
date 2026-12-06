@@ -33,6 +33,10 @@ typedef struct {
     IbmiPgClient *pg;           /* optional caller-owned persistent PG client */
     const char *spool_dir;      /* optional: local *SPLF spool directory */
     const char *jobq_dir;       /* optional: local batch job queue directory */
+    const char *ppcrun_path;    /* optional: ppcrun executable for cross-engine *PGM calls */
+    int confine_paths;          /* non-zero: enforce path confinement & disallow raw dlopen */
+    int enable_cl_build;        /* non-zero: allow compiler CL commands over /api/cl & /api/batch */
+    int sql_readonly;           /* non-zero: restrict /api/sql to read-only SELECT/WITH */
 } IbmiRpcConfig;
 
 typedef struct {

@@ -15,6 +15,7 @@
 #include "ibmi_savf.h"
 #include "ibmi_sql.h"
 #include "ibmi_store.h"
+#include "ibmi_store_ops.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1578,6 +1579,488 @@ static void test_c2_dspf_continuation(void)
     ibmi_job_free(&job);
 }
 
+static void test_audit_fixes_regression(void)
+{
+    char tmp[] = "/tmp/rpgfix_aud_XXXXXX";
+    char lib_a[PATH_MAX], lib_b[PATH_MAX], src_p[PATH_MAX];
+    char pg_sql[2048], err[512];
+    size_t pcnt = 0u;
+
+    CHECK(make_tmp_dir(tmp) != NULL, "mkdtemp audit fixes");
+    snprintf(lib_a, sizeof(lib_a), "%s/LIBA", tmp);
+    snprintf(lib_b, sizeof(lib_b), "%s/LIBB", tmp);
+    (void)mkdir(lib_a, 0755);
+    (void)mkdir(lib_b, 0755);
+
+    /* 1. Packed decimal even-digit overflow bound (digits=4 -> max 9999, 10000 overflows) */
+    {
+        uint8_t pk[3];
+        CHECK(ibmi_dec_packed_encode_i64(9999, 4u, pk, sizeof(pk)) == 0,
+              "packed(4) 9999 must succeed");
+        CHECK(ibmi_dec_packed_encode_i64(10000, 4u, pk, sizeof(pk)) != 0,
+              "packed(4) 10000 must fail (overflow)");
+        CHECK(ibmi_dec_packed_encode_i64(-10000, 4u, pk, sizeof(pk)) != 0,
+              "packed(4) -10000 must fail (overflow)");
+    }
+
+    /* 2. PG SQL translator: block _ibmi_* & comma-joined pg_*, positional INSERT col list, CAST TRUNC */
+    {
+        IbmiStoreLayout lay;
+        memset(&lay, 0, sizeof(lay));
+        snprintf(lay.name, sizeof(lay.name), "ORDERS");
+        lay.field_count = 2u;
+        snprintf(lay.fields[0].name, sizeof(lay.fields[0].name), "ID");
+        lay.fields[0].type = IBMI_FIELD_PACKED; lay.fields[0].digits = 7u; lay.fields[0].length = 4u;
+        snprintf(lay.fields[1].name, sizeof(lay.fields[1].name), "CODE");
+        lay.fields[1].type = IBMI_FIELD_CHAR; lay.fields[1].length = 8u;
+
+        CHECK(ibmi_pg_translate_select_sql("SELECT * FROM _ibmi_meta", "APP",
+                                           pg_sql, sizeof(pg_sql), &pcnt, err, sizeof(err)) < 0,
+              "SELECT from _ibmi_meta must be blocked");
+        CHECK(ibmi_pg_translate_dml_sql("UPDATE ORDERS SET CODE='X' FROM OTHER, pg_roles", "APP",
+                                        pg_sql, sizeof(pg_sql), &pcnt, err, sizeof(err)) < 0,
+              "comma-joined pg_roles in UPDATE FROM must be blocked");
+        CHECK(ibmi_pg_translate_dml_sql_ex("INSERT INTO ORDERS VALUES (42, 'OK')", "APP", NULL, &lay,
+                                           pg_sql, sizeof(pg_sql), &pcnt, err, sizeof(err)) == 0
+                  && strstr(pg_sql, "(\"id\",\"code\")") != NULL,
+              "positional INSERT with layout must emit explicit column list: %s", pg_sql);
+        CHECK(ibmi_pg_translate_select_sql("SELECT CAST(ID AS DECIMAL(5, 2)) FROM ORDERS", "APP",
+                                           pg_sql, sizeof(pg_sql), &pcnt, err, sizeof(err)) == 0
+                  && strstr(pg_sql, "TRUNC(CAST(") != NULL,
+              "CAST AS DECIMAL must use Db2-truncating TRUNC(): %s", pg_sql);
+    }
+
+    /* 3. Confined CL build gating & ADDLIBLE path-traversal check */
+    {
+        IbmiJob cjob;
+        IbmiBuildCtx bctx;
+        IbmiBuildResult bres;
+        ibmi_job_init(&cjob);
+        ibmi_build_ctx_init(&bctx, &cjob);
+        bctx.confine_paths = 1;
+        bctx.disallow_host_build = 1;
+        bctx.src_root = tmp;
+        CHECK(ibmi_build_exec_cl(&bctx, "CRTBNDRPG PGM(LIBA/X) SRCSTMF('x.rpgle')", &bres) != 0,
+              "disallow_host_build must reject CRTBNDRPG");
+        CHECK(ibmi_build_exec_cl(&bctx, "ADDLIBLE LIB('../evil')", &bres) != 0,
+              "confine_paths must reject traversal ADDLIBLE");
+        ibmi_job_free(&cjob);
+    }
+
+    /* 4. BASED(ptr) runtime access rejected with RNF7499 (while LIKE template still works) */
+    {
+        IbmiIrModule mod;
+        IbmiRpgCompileOpts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.src_path = "based_fail.rpgle";
+        CHECK(ibmi_rpg_parse(
+                  "**free\n"
+                  "dcl-s p pointer;\n"
+                  "dcl-s bx char(8) based(p);\n"
+                  "bx = 'BOOM';\n"
+                  "*inlr = *on;\n",
+                  &opts, &mod) != 0,
+              "runtime access to BASED variable must fail with RNF7499");
+        ibmi_ir_module_free(&mod);
+    }
+
+    /* 5. E2E RPGLE: %LOOKUP* relational + byte-DS CP037, whole-array compound ops,
+     *    *INZSR once-per-activation, *LDA, large LIKEDS (>1200B) return, nested DS spills,
+     *    and EXEC SQL SELECT INTO :hostDs :ind compilation! */
+    {
+        IbmiJob job;
+        IbmiBuildResult bres;
+        IbmiCallArg args[1];
+        char out[128];
+        char lib_spec[PATH_MAX + 32];
+        snprintf(src_p, sizeof(src_p), "%s/AUD01.pgm.sqlrpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt dftactgrp(*no) actgrp('AUDAG');\n"
+            "dcl-pi *n;\n"
+            "  pOut char(128);\n"
+            "end-pi;\n"
+            "dcl-ds bigT qualified template;\n"
+            "  head char(8);\n"
+            "  pad  char(1200);\n"
+            "  tail char(8);\n"
+            "end-ds;\n"
+            "dcl-ds dsArr qualified;\n"
+            "  codes char(4) dim(4);\n"
+            "  vals  packed(5:0) dim(4);\n"
+            "end-ds;\n"
+            "dcl-ds spDs qualified;\n"
+            "  a int(10);\n"
+            "  b int(10);\n"
+            "end-ds;\n"
+            "dcl-s nums int(10) dim(4);\n"
+            "dcl-s strs char(4) dim(3);\n"
+            "dcl-s ldaVal char(12) dtaara(*lda);\n"
+            "dcl-s inzCnt int(10) inz(0);\n"
+            "dcl-s i1 int(10); dcl-s i2 int(10); dcl-s i3 int(10); dcl-s i4 int(10);\n"
+            "dcl-ds gotBig likeds(bigT);\n"
+            "dcl-ds sqlRec qualified;\n"
+            "  c1 int(10);\n"
+            "  c2 char(4);\n"
+            "end-ds;\n"
+            "dcl-s sqlInd int(5) inz(0);\n"
+            "if 1 = 0;\n"
+            "  exec sql select 1, 'A' into :sqlRec :sqlInd from sysibm.sysdummy1;\n"
+            "endif;\n"
+            "dsArr.codes(1) = 'B100'; dsArr.codes(2) = 'D200';\n"
+            "dsArr.codes(3) = 'F300'; dsArr.codes(4) = 'H400';\n"
+            "dsArr.vals(1) = 10; dsArr.vals(2) = 20; dsArr.vals(3) = 30; dsArr.vals(4) = 40;\n"
+            "i1 = %lookuplt('E000' : dsArr.codes);\n"
+            "i2 = %lookupgt('D200' : dsArr.codes);\n"
+            "i3 = %lookuple(25 : dsArr.vals);\n"
+            "i4 = %lookupge(30 : dsArr.vals);\n"
+            "nums(1) = 1; nums(2) = 2; nums(3) = 3; nums(4) = 4;\n"
+            "nums += 10;\n"
+            "nums *= 2;\n"
+            "strs(1) = 'A'; strs(2) = 'B'; strs(3) = 'C';\n"
+            "strs += '!';\n"
+            "ldaVal = 'LDA_WORKS';\n"
+            "out ldaVal;\n"
+            "ldaVal = '';\n"
+            "in ldaVal;\n"
+            "gotBig = makeBig();\n"
+            "spDs.a = 3; spDs.b = 4;\n"
+            "bumpBoth(spDs.a : spDs.b);\n"
+            "pOut = %char(inzCnt) + '|' + %char(i1) + %char(i2) + %char(i3) + %char(i4)\n"
+            "     + '|' + %char(nums(4)) + '|' + %trim(strs(2))\n"
+            "     + '|' + %trim(ldaVal) + '|' + %trim(gotBig.tail)\n"
+            "     + '|' + %char(spDs.a) + ',' + %char(spDs.b);\n"
+            "return;\n"
+            "begsr *inzsr;\n"
+            "  inzCnt += 1;\n"
+            "endsr;\n"
+            "dcl-proc makeBig;\n"
+            "  dcl-pi *n likeds(bigT); end-pi;\n"
+            "  dcl-ds r likeds(bigT);\n"
+            "  r.head = 'HDR1';\n"
+            "  r.tail = 'TAIL99';\n"
+            "  return r;\n"
+            "end-proc;\n"
+            "dcl-proc bumpBoth;\n"
+            "  dcl-pi *n;\n"
+            "    x int(10);\n"
+            "    y int(10);\n"
+            "  end-pi;\n"
+            "  x += 10;\n"
+            "  y += 20;\n"
+            "end-proc;\n") == 0, "write AUD01.pgm.sqlrpgle");
+        ibmi_job_init(&job);
+        snprintf(lib_spec, sizeof(lib_spec), "LIBA=%s", lib_a);
+        CHECK(ibmi_job_add_lib(&job, lib_spec, err, sizeof(err)) == 0, "add LIBA");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTSQLRPGI OBJ(LIBA/AUD01) SRCSTMF('AUD01.pgm.sqlrpgle')",
+                          &bres) == 0 && bres.rc == 0,
+              "compile AUD01: %s", bres.summary);
+        memset(out, ' ', sizeof(out));
+        args[0].ptr = out; args[0].size = sizeof(out); args[0].flags = IBMI_ARG_INOUT;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "AUD01", args, 1u, err, sizeof(err)) == 0,
+              "call AUD01 #1: %s", err);
+        CHECK(strncmp(out, "1|2323|28|B!|LDA_WORKS|TAIL99|13,24", 35u) == 0,
+              "AUD01 #1 output mismatch: '%.64s'", out);
+        memset(out, ' ', sizeof(out));
+        CHECK(ibmi_job_call_native(&job, "LIBA", "AUD01", args, 1u, err, sizeof(err)) == 0,
+              "call AUD01 #2: %s", err);
+        CHECK(strncmp(out, "1|2323|28|B!|LDA_WORKS|TAIL99|13,24", 35u) == 0,
+              "AUD01 #2 (*INZSR once) mismatch: '%.64s'", out);
+        ibmi_job_free(&job);
+    }
+
+    /* 6. Cross-library IBMI_MOD_KEY isolation (same program name in LIBA vs LIBB) + unhandled div0 */
+    {
+        IbmiJob job;
+        IbmiBuildResult bres;
+        IbmiCallArg args[1];
+        int32_t v1 = 0, v2 = 0;
+        char spec_a[PATH_MAX + 32], spec_b[PATH_MAX + 32];
+        ibmi_job_init(&job);
+        snprintf(spec_a, sizeof(spec_a), "LIBA=%s", lib_a);
+        snprintf(spec_b, sizeof(spec_b), "LIBB=%s", lib_b);
+        CHECK(ibmi_job_add_lib(&job, spec_a, err, sizeof(err)) == 0
+                  && ibmi_job_add_lib(&job, spec_b, err, sizeof(err)) == 0, "add LIBA+LIBB");
+
+        snprintf(src_p, sizeof(src_p), "%s/SAMEPGM.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt dftactgrp(*no) actgrp('SHAREDAG');\n"
+            "dcl-pi *n; pCnt int(10); end-pi;\n"
+            "dcl-s c int(10) inz(0);\n"
+            "c += 1; pCnt = c;\n"
+            "return;\n") == 0, "write SAMEPGM A");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/SAMEPGM) SRCSTMF('SAMEPGM.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile LIBA/SAMEPGM: %s", bres.summary);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt dftactgrp(*no) actgrp('SHAREDAG');\n"
+            "dcl-pi *n; pCnt int(10); end-pi;\n"
+            "dcl-s c int(10) inz(100);\n"
+            "c += 1; pCnt = c;\n"
+            "return;\n") == 0, "write SAMEPGM B");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBB/SAMEPGM) SRCSTMF('SAMEPGM.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile LIBB/SAMEPGM: %s", bres.summary);
+
+        args[0].ptr = &v1; args[0].size = sizeof(v1); args[0].flags = IBMI_ARG_INOUT;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "SAMEPGM", args, 1u, err, sizeof(err)) == 0
+                  && v1 == 1, "LIBA/SAMEPGM #1 == 1 (got %d)", v1);
+        args[0].ptr = &v2;
+        CHECK(ibmi_job_call_native(&job, "LIBB", "SAMEPGM", args, 1u, err, sizeof(err)) == 0
+                  && v2 == 101, "LIBB/SAMEPGM #1 == 101 (isolated ctx, got %d)", v2);
+        args[0].ptr = &v1;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "SAMEPGM", args, 1u, err, sizeof(err)) == 0
+                  && v1 == 2, "LIBA/SAMEPGM #2 == 2 (got %d)", v1);
+
+        snprintf(src_p, sizeof(src_p), "%s/DIVBOOM.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "dcl-s x int(10) inz(10);\n"
+            "dcl-s z int(10) inz(0);\n"
+            "x = x / z;\n"
+            "*inlr = *on;\n") == 0, "write DIVBOOM");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/DIVBOOM) SRCSTMF('DIVBOOM.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile DIVBOOM: %s", bres.summary);
+        err[0] = '\0';
+        CHECK(ibmi_job_call_native(&job, "LIBA", "DIVBOOM", NULL, 0u, err, sizeof(err)) != 0
+                  && strstr(err, "0102") != NULL,
+              "unhandled divide-by-zero must abort with RNX0102 (got '%s')", err);
+        ibmi_job_free(&job);
+    }
+
+    /* 7. Non-DS DIM(4) array CALL/EXTPGM ABI + CTL-OPT MAIN(proc) array param */
+    {
+        IbmiJob job;
+        IbmiBuildResult bres;
+        IbmiCallArg args[1];
+        int32_t out_sum = 0;
+        char spec_a[PATH_MAX + 32];
+        ibmi_job_init(&job);
+        snprintf(spec_a, sizeof(spec_a), "LIBA=%s", lib_a);
+        CHECK(ibmi_job_add_lib(&job, spec_a, err, sizeof(err)) == 0, "add LIBA for array CALL");
+
+        snprintf(src_p, sizeof(src_p), "%s/ARRCALLEE.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt main(runArr) dftactgrp(*no);\n"
+            "dcl-proc runArr;\n"
+            "  dcl-pi *n;\n"
+            "    pNums int(10) dim(4);\n"
+            "  end-pi;\n"
+            "  dcl-s i int(10);\n"
+            "  for i = 1 to 4;\n"
+            "    pNums(i) += 100;\n"
+            "  endfor;\n"
+            "end-proc;\n") == 0, "write ARRCALLEE");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/ARRCALLEE) SRCSTMF('ARRCALLEE.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile ARRCALLEE: %s", bres.summary);
+
+        snprintf(src_p, sizeof(src_p), "%s/ARRCALLER.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt dftactgrp(*no);\n"
+            "dcl-pi *n; pSum int(10); end-pi;\n"
+            "dcl-pr arrCallee extpgm('ARRCALLEE');\n"
+            "  a int(10) dim(4);\n"
+            "end-pr;\n"
+            "dcl-s v int(10) dim(4);\n"
+            "v(1) = 1; v(2) = 2; v(3) = 3; v(4) = 4;\n"
+            "arrCallee(v);\n"
+            "pSum = v(1) + v(2) + v(3) + v(4);\n"
+            "*inlr = *on;\n") == 0, "write ARRCALLER");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/ARRCALLER) SRCSTMF('ARRCALLER.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile ARRCALLER: %s", bres.summary);
+
+        args[0].ptr = &out_sum; args[0].size = sizeof(out_sum); args[0].flags = IBMI_ARG_INOUT;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "ARRCALLER", args, 1u, err, sizeof(err)) == 0
+                  && out_sum == 410,
+              "non-DS array EXTPGM + CTL-OPT MAIN round-trip == 410 (got %d, err='%s')",
+              out_sum, err);
+        ibmi_job_free(&job);
+    }
+
+    /* 8. EVAL(E) + next statement, handled (E) inside MONITOR, subproc array %LOOKUP + CONST DIM,
+     *    CP037 %LOOKUP* collation + count==0, large LIKEDS binary passthrough, and CPYSPLF TOFILE
+     *    under confine_paths=1 */
+    {
+        IbmiJob job;
+        IbmiBuildCtx bctx;
+        IbmiBuildResult bres;
+        IbmiCallArg args[4];
+        char spec_a[PATH_MAX + 32];
+        int32_t o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+
+        ibmi_job_init(&job);
+        snprintf(spec_a, sizeof(spec_a), "LIBA=%s", lib_a);
+        CHECK(ibmi_job_add_lib(&job, spec_a, err, sizeof(err)) == 0, "add LIBA for carbon fixes");
+
+        /* 8a. EVAL(E) must clear err_raised so next stmt runs, and handled (E) inside MONITOR must NOT jump to ON-ERROR */
+        snprintf(src_p, sizeof(src_p), "%s/EVALEOK.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "dcl-pi *n;\n"
+            "  pErr int(10);\n"
+            "  pAfter int(10);\n"
+            "  pMonCaught int(10);\n"
+            "  pMonReal int(10);\n"
+            "end-pi;\n"
+            "dcl-s a int(10) inz(10);\n"
+            "dcl-s z int(10) inz(0);\n"
+            "dcl-s r int(10) inz(0);\n"
+            "eval(e) r = a / z;\n"
+            "if %error();\n"
+            "  pErr = %status();\n"
+            "endif;\n"
+            "pAfter = 42;\n"
+            "pMonCaught = 0;\n"
+            "monitor;\n"
+            "  eval(e) r = a / z;\n"
+            "  pAfter = 99;\n"
+            "on-error;\n"
+            "  pMonCaught = 1;\n"
+            "endmon;\n"
+            "pMonReal = 0;\n"
+            "monitor;\n"
+            "  r = a / z;\n"
+            "on-error 102;\n"
+            "  pMonReal = 102;\n"
+            "endmon;\n"
+            "*inlr = *on;\n") == 0, "write EVALEOK");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/EVALEOK) SRCSTMF('EVALEOK.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile EVALEOK: %s", bres.summary);
+        args[0].ptr = &o1; args[0].size = sizeof(o1); args[0].flags = IBMI_ARG_INOUT;
+        args[1].ptr = &o2; args[1].size = sizeof(o2); args[1].flags = IBMI_ARG_INOUT;
+        args[2].ptr = &o3; args[2].size = sizeof(o3); args[2].flags = IBMI_ARG_INOUT;
+        args[3].ptr = &o4; args[3].size = sizeof(o4); args[3].flags = IBMI_ARG_INOUT;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "EVALEOK", args, 4u, err, sizeof(err)) == 0
+                  && o1 == 102 && o2 == 99 && o3 == 0 && o4 == 102,
+              "EVAL(E) + MONITOR semantics (o1=%d o2=%d o3=%d o4=%d err='%s')",
+              o1, o2, o3, o4, err);
+
+        /* 8b. Subprocedure numeric array param + %LOOKUP + CONST DIM + CP037 %LOOKUPLT + count=0 + large binary LIKEDS passthrough */
+        snprintf(src_p, sizeof(src_p), "%s/SUBARR.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "ctl-opt dftactgrp(*no);\n"
+            "dcl-pi *n;\n"
+            "  pIdx int(10);\n"
+            "  pZero int(10);\n"
+            "  pEbcdic int(10);\n"
+            "  pBinOk int(10);\n"
+            "end-pi;\n"
+            "dcl-ds big_t template qualified;\n"
+            "  hdr int(10);\n"
+            "  pad char(1200);\n"
+            "  tail int(10);\n"
+            "end-ds;\n"
+            "dcl-s nums int(10) dim(4);\n"
+            "dcl-s strs char(4) dim(3);\n"
+            "dcl-ds res likeds(big_t);\n"
+            "nums(1) = 10; nums(2) = 20; nums(3) = 30; nums(4) = 40;\n"
+            "pIdx = findInArr(nums : 30);\n"
+            "pZero = %lookup(30 : nums : 1 : 0);\n"
+            "strs(1) = 'a'; strs(2) = 'A'; strs(3) = '0';\n"
+            "pEbcdic = %lookuplt('A' : strs);\n"
+            "res = passthruBig();\n"
+            "if res.hdr = 77 and res.tail = 88;\n"
+            "  pBinOk = 1;\n"
+            "else;\n"
+            "  pBinOk = 0;\n"
+            "endif;\n"
+            "*inlr = *on;\n"
+            "dcl-proc findInArr;\n"
+            "  dcl-pi *n int(10);\n"
+            "    pA int(10) dim(4) const;\n"
+            "    pNeedle int(10) const;\n"
+            "  end-pi;\n"
+            "  return %lookup(pNeedle : pA);\n"
+            "end-proc;\n"
+            "dcl-proc makeBig;\n"
+            "  dcl-pi *n likeds(big_t); end-pi;\n"
+            "  dcl-ds b likeds(big_t);\n"
+            "  clear b;\n"
+            "  b.hdr = 77; b.pad = 'BIG'; b.tail = 88;\n"
+            "  return b;\n"
+            "end-proc;\n"
+            "dcl-proc passthruBig;\n"
+            "  dcl-pi *n likeds(big_t); end-pi;\n"
+            "  return makeBig();\n"
+            "end-proc;\n") == 0, "write SUBARR");
+        CHECK(compile_rpg(&job, tmp,
+                          "CRTBNDRPG PGM(LIBA/SUBARR) SRCSTMF('SUBARR.pgm.rpgle')",
+                          &bres) == 0 && bres.rc == 0, "compile SUBARR: %s", bres.summary);
+        o1 = o2 = o3 = o4 = -1;
+        CHECK(ibmi_job_call_native(&job, "LIBA", "SUBARR", args, 4u, err, sizeof(err)) == 0
+                  && o1 == 3 && o2 == 0 && o3 == 1 && o4 == 1,
+              "SUBARR (idx=%d zero=%d ebcdic=%d bin=%d err='%s')",
+              o1, o2, o3, o4, err);
+
+        /* 8c. /COPY path traversal under confine_paths=1 must be rejected */
+        snprintf(src_p, sizeof(src_p), "%s/BADCOPY.pgm.rpgle", tmp);
+        CHECK(write_text(src_p,
+            "**free\n"
+            "/copy QRPGLESRC,../../../../etc/hosts\n"
+            "*inlr = *on;\n") == 0, "write BADCOPY");
+        ibmi_build_ctx_init(&bctx, &job);
+        bctx.src_root = tmp;
+        bctx.include_dir = g_inc_dir;
+        bctx.cc_path = g_cc_path;
+        bctx.confine_paths = 1;
+        memset(&bres, 0, sizeof(bres));
+        CHECK(ibmi_build_exec_cl(&bctx, "CRTBNDRPG PGM(LIBA/BADCOPY) SRCSTMF('BADCOPY.pgm.rpgle')",
+                                 &bres) != 0,
+              "confined /COPY FILE,../ traversal must fail");
+
+        /* 8d. CPYSPLF TOFILE(...) under confine_paths=1 must succeed (not fail with CPF3303) */
+        {
+            char spool_d[480];
+            snprintf(spool_d, sizeof(spool_d), "%.450s/spool_conf", tmp);
+            (void)mkdir(spool_d, 0755);
+            snprintf(job.spool_dir, sizeof(job.spool_dir), "%s", spool_d);
+            {
+                IbmiSplfWriter sw;
+                ibmi_splf_writer_init(&sw);
+                CHECK(ibmi_splf_open(&sw, spool_d, NULL, NULL, "QSYSPRT", "QUSER", "TESTJOB",
+                                     NULL, err, sizeof(err)) == 0
+                          && ibmi_splf_write_line(&sw, "LINE1", 0u, 1u, 0u, 0u, NULL) == 0
+                          && ibmi_splf_close(&sw, NULL, err, sizeof(err)) == 0,
+                      "seed splf for CPYSPLF TOFILE: %s", err);
+                ibmi_splf_writer_free(&sw);
+            }
+            ibmi_build_ctx_init(&bctx, &job);
+            bctx.src_root = tmp;
+            bctx.tostmf_root = spool_d;
+            bctx.confine_paths = 1;
+            memset(&bres, 0, sizeof(bres));
+            CHECK(ibmi_build_exec_cl(&bctx, "CRTPF FILE(LIBA/SPLOUT) RCDLEN(80)", &bres) == 0,
+                  "CRTPF SPLOUT: %s", bres.summary);
+            memset(&bres, 0, sizeof(bres));
+            CHECK(ibmi_build_exec_cl(&bctx, "CPYSPLF FILE(QSYSPRT) TOFILE(LIBA/SPLOUT)", &bres) == 0,
+                  "CPYSPLF TOFILE under confine_paths=1 must succeed: %s", bres.summary);
+        }
+
+        /* 8e. ibmilib diff must FAIL (non-zero) when target is missing on both sides */
+        if (g_ibmilib_path != NULL && g_ppcrun_path != NULL) {
+            char cmd[PATH_MAX * 2 + 256];
+            int drc;
+            snprintf(cmd, sizeof(cmd),
+                     "\"%s\" diff --ppcrun \"%s\" --lib LIBA=\"%s\" LIBA/NOSUCHPGM >/dev/null 2>&1",
+                     g_ibmilib_path, g_ppcrun_path, lib_a);
+            drc = system(cmd);
+            CHECK(drc != 0, "ibmilib diff must fail when program missing on both engines");
+        }
+
+        ibmi_job_free(&job);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -1609,6 +2092,7 @@ int main(int argc, char **argv)
     test_c5_clle_else_if_and_runsql_begin();
     test_d1_wide_table_and_v7r5_savf();
     test_d3_ibmilib_call_and_large_pep_args();
+    test_audit_fixes_regression();
 
     cleanup_all_tmp_dirs();
     printf("rpg_fixes_test: %d passed, %d failed\n", g_pass, g_fail);

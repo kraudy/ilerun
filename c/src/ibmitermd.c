@@ -22,6 +22,9 @@
  *   - --tn5250 <port> : persistent RFC 1205 TN5250 TCP server
  *   - --http <port>   : built-in HTTP/1.1 (/, /health) + RFC 6455 /ws server
  */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -198,6 +201,8 @@ typedef struct {
     const char *web_file;
     const char *api_token;
     int allow_unauthenticated_dev;
+    int enable_cl_build;
+    int sql_readonly;
     int headless;
     int force_tty;
     int has_tcp;
@@ -1507,6 +1512,63 @@ static int read_entire_file(const char *path, char **out,
     return 0;
 }
 
+static int termd_is_networked_mode(IbmiTermMode mode)
+{
+    return mode == IBMI_TERM_WEBSOCKET
+        || mode == IBMI_TERM_TCP_NDJSON
+        || mode == IBMI_TERM_TCP_TN5250;
+}
+
+static int termd_is_safe_ident(const char *s)
+{
+    size_t i;
+    if (s == NULL || s[0] == '\0' || strlen(s) > 10u) return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    for (i = 0u; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '@' || c == '#' || c == '$' || c == '*')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int termd_path_within_root(const char *root, const char *cand)
+{
+    char real_root[4096], real_cand[4096];
+    size_t rlen;
+    if (root == NULL || root[0] == '\0' || cand == NULL || cand[0] == '\0') return 0;
+    if (realpath(root, real_root) == NULL || realpath(cand, real_cand) == NULL) return 0;
+    rlen = strlen(real_root);
+    if (strcmp(real_cand, real_root) == 0) return 1;
+    if (rlen == 1u && real_root[0] == '/') return real_cand[0] == '/';
+    return strncmp(real_cand, real_root, rlen) == 0 && real_cand[rlen] == '/';
+}
+
+static void termd_reap_child_bounded(pid_t pid, int force_terminate)
+{
+    int status = 0;
+    int tries;
+    if (pid <= 0) return;
+    if (force_terminate) {
+        (void)kill(-pid, SIGTERM);
+        (void)kill(pid, SIGTERM);
+        for (tries = 0; tries < 20; tries++) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid || (w < 0 && errno == ECHILD)) return;
+            {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = 50000000L;
+                (void)nanosleep(&ts, NULL);
+            }
+        }
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
 static int bridge_ws_to_ppcrun(int ws_in_fd, int ws_out_fd,
                                int child_in_fd, int child_out_fd)
 {
@@ -1521,7 +1583,7 @@ static int bridge_ws_to_ppcrun(int ws_in_fd, int ws_out_fd,
         free(ws_buf);
         return -1;
     }
-    while (!child_eof) {
+    while (!child_eof && !ws_closed && !g_termd_stop) {
         struct pollfd pfds[2];
         nfds_t nfds = 0;
         int idx_child = -1, idx_ws = -1;
@@ -1538,12 +1600,15 @@ static int bridge_ws_to_ppcrun(int ws_in_fd, int ws_out_fd,
             pfds[nfds].revents = 0;
             idx_ws = (int)nfds++;
         }
-        prc = poll(pfds, nfds, -1);
+        prc = poll(pfds, nfds, 1000);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
+        }
+        if (prc == 0) {
+            continue;
         }
         if (idx_child >= 0 && (pfds[idx_child].revents & (POLLIN | POLLHUP)) != 0) {
             size_t len = 0;
@@ -1579,7 +1644,7 @@ static int bridge_ws_to_ppcrun(int ws_in_fd, int ws_out_fd,
     }
     free(child_buf);
     free(ws_buf);
-    return ws_closed ? 1 : 0;
+    return (ws_closed || g_termd_stop) ? 1 : 0;
 }
 
 static void termd_set_cloexec(int fd)
@@ -1592,10 +1657,12 @@ static void termd_set_cloexec(int fd)
     }
 }
 
-static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
+static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec,
+                                 const char *const *pep_args, size_t n_pep_args)
 {
-    const char *argv[96];
+    const char *argv[128];
     char lib_specs[TERMD_MAX_LIBS][600];
+    char pep_arg_bufs[16][300];
     size_t argc = 0;
     size_t i;
     pid_t pid;
@@ -1609,6 +1676,13 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
     long t0 = monotonic_ms();
     long elapsed_ms = 0;
     char kv[256];
+
+    if (sess->mode == IBMI_TERM_TCP_TN5250) {
+        termd_set_status(sess, 1,
+                         "CALL %s: interactive TN5250 ppcrun bridge not supported; use Web5250/NDJSON or compile with ibmic",
+                         target_spec);
+        return -1;
+    }
 
     argv[argc++] = sess->cfg->ppcrun_path;
     for (i = 0; i < sess->job.libl.count && i < TERMD_MAX_LIBS; i++) {
@@ -1624,9 +1698,24 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
     }
     argv[argc++] = "--pgm";
     argv[argc++] = target_spec;
+    for (i = 0u; i < n_pep_args && i < 16u; i++) {
+        if (pep_args != NULL && pep_args[i] != NULL && pep_args[i][0] != '\0') {
+            snprintf(pep_arg_bufs[i], sizeof(pep_arg_bufs[i]), "str:%s", pep_args[i]);
+            argv[argc++] = "--pep-arg";
+            argv[argc++] = pep_arg_bufs[i];
+        }
+    }
     if (sess->job.user[0] != '\0') {
         argv[argc++] = "--job-user";
         argv[argc++] = sess->job.user;
+    }
+    if (sess->job.curlib[0] != '\0') {
+        argv[argc++] = "--curlib";
+        argv[argc++] = sess->job.curlib;
+    }
+    if (sess->job.timestamp_explicit && sess->job.iso_timestamp[0] != '\0') {
+        argv[argc++] = "--job-timestamp";
+        argv[argc++] = sess->job.iso_timestamp;
     }
     if (pass_pg_fd) {
         /* Deliver PG conninfo via one-shot pipe on fd 3 (never in argv/cmdline
@@ -1640,6 +1729,10 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
                    && sess->cfg->pg_schema[0] != '\0') {
             argv[argc++] = "--pg-schema";
             argv[argc++] = sess->cfg->pg_schema;
+        }
+        if (sess->job.qtemp_pg_schema[0] != '\0') {
+            argv[argc++] = "--qtemp-pg-schema";
+            argv[argc++] = sess->job.qtemp_pg_schema;
         }
     }
     if (sess->mode == IBMI_TERM_HEADLESS_NDJSON
@@ -1696,9 +1789,27 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
         termd_set_status(sess, 1, "CALL spawn prepare failed");
         return -1;
     }
+    /* Scrub daemon-level IBMI_LIBL/IBMI_PG_SCHEMA/IBMI_USER from child env so
+     * ppcrun never resurrects stale daemon env when the session changed *LIBL. */
+    if (sp.envp != NULL) {
+        size_t r = 0u, w = 0u;
+        while (sp.envp[r] != NULL) {
+            const char *ev = sp.envp[r];
+            if (strncmp(ev, "IBMI_LIBL=", 10u) == 0
+                    || strncmp(ev, "IBMI_PG_SCHEMA=", 15u) == 0
+                    || strncmp(ev, "IBMI_USER=", 10u) == 0) {
+                r++;
+                continue;
+            }
+            sp.envp[w++] = sp.envp[r++];
+        }
+        sp.envp[w] = NULL;
+    }
 
+    ibmi_job_suspend_local_files(&sess->job);
     pid = fork();
     if (pid < 0) {
+        ibmi_job_resume_local_files(&sess->job);
         ibmi_safe_spawn_free(&sp);
         if (use_ws_bridge) {
             close(to_child[0]); close(to_child[1]);
@@ -1749,6 +1860,7 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
             close_from = 4;
         }
         ibmi_safe_spawn_close_fds_from(close_from, sp.max_fd);
+        (void)setpgid(0, 0);
         execve(sp.exe_path, (char *const *)argv, sp.envp);
         _exit(127);
     }
@@ -1766,18 +1878,29 @@ static int spawn_ppcrun_for_call(TermdSession *sess, const char *target_spec)
         close(from_child[0]);
         if (brc > 0) {
             sess->quit_requested = 1;
-        }
-    }
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            termd_set_status(sess, 1, "CALL waitpid failed: %s", strerror(errno));
-            snprintf(kv, sizeof(kv), "kind=ppcrun_obj target=%.80s rc=-1 elapsed_ms=%ld",
-                     target_spec, monotonic_ms() - t0);
-            termd_log(sess->cfg, "ERROR", "runtime", kv,
-                      "CALL waitpid failed: %s", strerror(errno));
+            termd_reap_child_bounded(pid, 1);
+            ibmi_job_resume_local_files(&sess->job);
             return -1;
         }
     }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) {
+            if (g_termd_stop) {
+                termd_reap_child_bounded(pid, 1);
+                ibmi_job_resume_local_files(&sess->job);
+                return -1;
+            }
+            continue;
+        }
+        ibmi_job_resume_local_files(&sess->job);
+        termd_set_status(sess, 1, "CALL waitpid failed: %s", strerror(errno));
+        snprintf(kv, sizeof(kv), "kind=ppcrun_obj target=%.80s rc=-1 elapsed_ms=%ld",
+                 target_spec, monotonic_ms() - t0);
+        termd_log(sess->cfg, "ERROR", "runtime", kv,
+                  "CALL waitpid failed: %s", strerror(errno));
+        return -1;
+    }
+    ibmi_job_resume_local_files(&sess->job);
     elapsed_ms = monotonic_ms() - t0;
     if (elapsed_ms < 0) {
         elapsed_ms = 0;
@@ -1828,8 +1951,17 @@ static int termd_exec_build_cmd(TermdSession *sess, const char *cmdline)
     }
 
     ibmi_build_ctx_init(&ctx, &sess->job);
+    if (sess->mode == IBMI_TERM_WEBSOCKET
+            || sess->mode == IBMI_TERM_TCP_NDJSON
+            || sess->mode == IBMI_TERM_TCP_TN5250) {
+        ctx.confine_paths = 1;
+        ctx.disallow_host_build = !sess->cfg->enable_cl_build;
+    }
     if (sess->cfg->src_dir != NULL && sess->cfg->src_dir[0] != '\0') {
         ctx.src_root = sess->cfg->src_dir;
+    }
+    if (sess->cfg->spool_dir != NULL && sess->cfg->spool_dir[0] != '\0') {
+        ctx.tostmf_root = sess->cfg->spool_dir;
     }
 
     rc = ibmi_build_exec_cl(&ctx, cmdline, res);
@@ -2056,6 +2188,13 @@ static int cmd_addlible(TermdSession *sess, int argc, char **argv,
         termd_set_status(sess, 1, "Usage: ADDLIBLE [LIB=]DIR|SAVF");
         return -1;
     }
+    if (termd_is_networked_mode(sess->mode) && !sess->cfg->enable_cl_build
+            && (strchr(argv[0], '/') != NULL || strchr(argv[0], '=') != NULL
+                || strcmp(argv[0], ".") == 0 || strcmp(argv[0], "..") == 0
+                || strstr(argv[0], "..") != NULL)) {
+        termd_set_status(sess, 1, "ADDLIBLE with host paths is disabled in networked mode");
+        return -1;
+    }
     err[0] = '\0';
     if (ibmi_job_add_lib(&sess->job, argv[0], err, sizeof(err)) != 0) {
         termd_set_status(sess, 1, "ADDLIBLE failed: %s", err);
@@ -2092,6 +2231,10 @@ static int cmd_rstlib(TermdSession *sess, int argc, char **argv,
         termd_set_status(sess, 1, "Usage: RSTLIB <SAVF> <DEST_DIR>");
         return -1;
     }
+    if (termd_is_networked_mode(sess->mode) && !sess->cfg->enable_cl_build) {
+        termd_set_status(sess, 1, "RSTLIB is disabled in networked mode");
+        return -1;
+    }
     memset(&rep, 0, sizeof(rep));
     err[0] = '\0';
     if (ibmi_lib_restore_savf(argv[0], argv[1], &rep, err, sizeof(err)) != 0) {
@@ -2125,6 +2268,10 @@ static int cmd_pgload(TermdSession *sess, int argc, char **argv,
         return -1;
     }
     if (argc == 3) {
+        if (termd_is_networked_mode(sess->mode) && !sess->cfg->enable_cl_build) {
+            termd_set_status(sess, 1, "PGLOAD with custom CONNINFO is disabled in networked mode");
+            return -1;
+        }
         if (ibmi_pg_connect(argv[0], &pg, err, sizeof(err)) != 0) {
             termd_set_status(sess, 1, "PGLOAD connect failed: %s", err);
             termd_log(sess->cfg, "ERROR", "pg", "op=PGLOAD",
@@ -2149,6 +2296,10 @@ static int cmd_pgload(TermdSession *sess, int argc, char **argv,
         const char *resolved = resolve_lib_entry(sess, src, NULL, 0);
         if (resolved != NULL) {
             src = resolved;
+        } else if (termd_is_networked_mode(sess->mode) && !sess->cfg->enable_cl_build) {
+            termd_set_status(sess, 1, "PGLOAD requires a library in *LIBL in networked mode");
+            if (owns_pg) ibmi_pg_disconnect(pg);
+            return -1;
         }
     }
     if (ibmi_lib_list_objects(src, objs, 128u, &total, err, sizeof(err)) != 0) {
@@ -2210,6 +2361,11 @@ static int cmd_runsqlstm(TermdSession *sess, int argc, char **argv,
         return -1;
     }
     lib_dir = resolve_lib_entry(sess, argv[0], NULL, 0);
+    if (termd_is_networked_mode(sess->mode)
+            && !termd_path_within_root(sess->cfg->src_dir, argv[1])) {
+        termd_set_status(sess, 1, "RUNSQLSTM: file outside configured src_dir");
+        return -1;
+    }
     err[0] = '\0';
     if (read_entire_file(argv[1], &sql, err, sizeof(err)) != 0) {
         termd_set_status(sess, 1, "RUNSQLSTM: %s", err);
@@ -2304,7 +2460,8 @@ static int cmd_call(TermdSession *sess, int argc, char **argv,
     slash = strchr(target_arg, '/');
     if (slash != NULL) {
         size_t llen = (size_t)(slash - target_arg);
-        if (llen == 0 || llen >= sizeof(lib_buf) || slash[1] == '\0') {
+        if (llen == 0 || llen >= sizeof(lib_buf) || slash[1] == '\0'
+                || strchr(slash + 1, '/') != NULL) {
             termd_set_status(sess, 1, "CALL: malformed target '%s'", target_arg);
             snprintf(kv, sizeof(kv), "target=%.80s rc=-1 elapsed_ms=0",
                      target_arg);
@@ -2315,6 +2472,10 @@ static int cmd_call(TermdSession *sess, int argc, char **argv,
         memcpy(lib_buf, target_arg, llen);
         lib_buf[llen] = '\0';
         copy_trunc(pgm_buf, sizeof(pgm_buf), slash + 1);
+        if (!termd_is_safe_ident(lib_buf) || !termd_is_safe_ident(pgm_buf)) {
+            termd_set_status(sess, 1, "CALL: invalid target identifier '%s'", target_arg);
+            return -1;
+        }
         if (strcasecmp(lib_buf, "*LIBL") != 0
                 && strcasecmp(lib_buf, "*CURLIB") != 0) {
             lib_hint = lib_buf;
@@ -2325,97 +2486,177 @@ static int cmd_call(TermdSession *sess, int argc, char **argv,
         pgm_name = pgm_buf;
     } else {
         copy_trunc(pgm_buf, sizeof(pgm_buf), target_arg);
+        if (!termd_is_safe_ident(pgm_buf)) {
+            termd_set_status(sess, 1, "CALL: invalid program identifier '%s'", target_arg);
+            return -1;
+        }
         pgm_name = pgm_buf;
     }
 
-    /* 1. Check native Linux <LIB>/<PGM>.pgm.so via *LIBL first. */
-    err[0] = '\0';
-    so_path[0] = '\0';
-    nrc = ibmi_job_resolve_native(&sess->job, lib_hint, pgm_name,
-                                  so_path, sizeof(so_path), err, sizeof(err));
-    if (nrc == 0) {
-        IbmiCallArg call_args[16];
-        char arg_bufs[16][256];
-        size_t n_args = 0;
-        size_t msg_before = sess->job.msgq.count;
-        long t0 = monotonic_ms();
-        long elapsed_ms = 0;
-        int i, crc;
-
-        for (i = 1; i < argc && n_args < 16u; i++) {
-            memset(arg_bufs[n_args], 0, sizeof(arg_bufs[n_args]));
-            snprintf(arg_bufs[n_args], sizeof(arg_bufs[n_args]), "%s", argv[i]);
-            call_args[n_args].ptr = arg_bufs[n_args];
-            call_args[n_args].size = sizeof(arg_bufs[n_args]);
-            call_args[n_args].flags = IBMI_ARG_INOUT;
-            n_args++;
-        }
-        crc = ibmi_job_call_native(&sess->job, lib_hint, pgm_name,
-                                   n_args ? call_args : NULL, n_args,
-                                   err, sizeof(err));
-        elapsed_ms = monotonic_ms() - t0;
-        if (elapsed_ms < 0) {
-            elapsed_ms = 0;
-        }
-        {
-            size_t mi;
-            for (mi = msg_before; mi < sess->job.msgq.count; mi++) {
-                const IbmiMsg *m = &sess->job.msgq.entries[mi];
-                char mtext[64];
-                size_t k, n;
-                if (!m->active) {
-                    continue;
-                }
-                n = m->data_len < sizeof(mtext) - 1u
-                    ? m->data_len : sizeof(mtext) - 1u;
-                for (k = 0; k < n; k++) {
-                    uint8_t b = m->data[k];
-                    mtext[k] = (b >= 0x20u && b <= 0x7Eu) ? (char)b : ' ';
-                }
-                mtext[n] = '\0';
-                termd_printf_qcmd(sess, "  [%s] %s", m->msg_id, mtext);
-                termd_log_job(sess, "MSG [%s] %s", m->msg_id, mtext);
-            }
-        }
-        if (crc != 0) {
-            termd_printf_qcmd(sess, "CALL %s (.so) failed (rc=%d): %s",
-                              target_arg, crc, err);
-            termd_log_job(sess, "CALL %s (.so) FAILED rc=%d: %.40s",
-                          target_arg, crc, err);
-            termd_set_status(sess, 1, "Native CALL %s failed (rc=%d).",
-                             target_arg, crc);
-            snprintf(kv, sizeof(kv), "kind=native_so target=%.80s rc=%d elapsed_ms=%ld",
-                     target_arg, crc, elapsed_ms);
-            termd_log(sess->cfg, "ERROR", "runtime", kv,
-                      "CALL %s (.so) failed: %s",
-                      target_arg, err[0] ? err : "non-zero return");
-            return -1;
-        }
-        termd_printf_qcmd(sess, "CALL %s (native .so) completed normally.",
-                          target_arg);
-        termd_log_job(sess, "CALL %s (.so) rc=0 (%ld ms)",
-                      target_arg, elapsed_ms);
-        termd_set_status(sess, 0, "Native CALL %s completed (rc=0).", target_arg);
-        snprintf(kv, sizeof(kv), "kind=native_so target=%.80s rc=0 elapsed_ms=%ld",
-                 target_arg, elapsed_ms);
-        termd_log(sess->cfg, "INFO", "runtime", kv,
-                  "CALL %s (native .so) completed normally", target_arg);
-        return 0;
-    }
-
-    /* 2. Check PowerPC-AS <LIB>/<PGM>.obj (or SAVF *PGM) before spawning ppcrun. */
+    /* Resolve per *LIBL slot in strict library order so a .pgm.so in a lower
+     * library never shadows a *PGM in a higher library (and vice-versa). */
     {
-        uint8_t *obj_bytes = NULL;
-        size_t obj_size = 0;
-        int orc = ibmi_libl_load_object(&sess->job.libl, lib_hint, pgm_name,
-                                        IBMI_RESOLVE_PGM,
-                                        &obj_bytes, &obj_size,
-                                        NULL, 0, NULL, 0,
-                                        err, sizeof(err));
-        free(obj_bytes);
-        if (orc == 0 || access(target_arg, R_OK) == 0) {
-            return spawn_ppcrun_for_call(sess, target_arg);
+        int winner_kind = 0; /* 1 = native .pgm.so, 2 = PowerPC *PGM */
+        char winner_lib[32] = {0};
+        char expanded_target[128];
+        size_t li;
+        for (li = 0u; li < sess->job.libl.count && winner_kind == 0; li++) {
+            const IbmiLibEntry *e = &sess->job.libl.entries[li];
+            IbmiLibList one;
+            if (lib_hint != NULL && lib_hint[0] != '\0'
+                    && e->name[0] != '\0' && strcasecmp(e->name, lib_hint) != 0) {
+                continue;
+            }
+            ibmi_libl_init(&one);
+            one.entries[0] = *e;
+            one.entries[0].savf = NULL;
+            one.count = 1u;
+            err[0] = '\0';
+            so_path[0] = '\0';
+            if (ibmi_libl_resolve_path(&one, lib_hint, pgm_name,
+                                       IBMI_RESOLVE_PGM_SO,
+                                       winner_lib, sizeof(winner_lib),
+                                       so_path, sizeof(so_path),
+                                       err, sizeof(err)) == 0) {
+                winner_kind = 1;
+                if (winner_lib[0] == '\0' && e->name[0] != '\0') {
+                    copy_trunc(winner_lib, sizeof(winner_lib), e->name);
+                }
+            } else {
+                uint8_t *obj_bytes = NULL;
+                size_t obj_size = 0u;
+                if (ibmi_libl_load_object(&one, lib_hint, pgm_name,
+                                          IBMI_RESOLVE_PGM,
+                                          &obj_bytes, &obj_size,
+                                          winner_lib, sizeof(winner_lib),
+                                          NULL, 0u, err, sizeof(err)) == 0) {
+                    winner_kind = 2;
+                    if (winner_lib[0] == '\0' && e->name[0] != '\0') {
+                        copy_trunc(winner_lib, sizeof(winner_lib), e->name);
+                    }
+                }
+                free(obj_bytes);
+            }
+            ibmi_libl_free(&one);
         }
+
+        if (winner_kind == 1) {
+            IbmiCallArg call_args[16];
+            char arg_bufs[16][256];
+            size_t n_args = 0;
+            size_t msg_before = sess->job.msgq.count;
+            long t0 = monotonic_ms();
+            long elapsed_ms = 0;
+            int i, crc;
+            const char *eff_lib = winner_lib[0] ? winner_lib : lib_hint;
+
+            for (i = 1; i < argc && n_args < 16u; i++) {
+                const char *av = argv[i];
+                size_t alen;
+                if (strncasecmp(av, "PARM(", 5u) == 0) av += 5;
+                memset(arg_bufs[n_args], 0, sizeof(arg_bufs[n_args]));
+                snprintf(arg_bufs[n_args], sizeof(arg_bufs[n_args]), "%s", av);
+                alen = strlen(arg_bufs[n_args]);
+                if (alen > 0u && arg_bufs[n_args][alen - 1u] == ')') {
+                    arg_bufs[n_args][--alen] = '\0';
+                }
+                if (alen >= 2u && arg_bufs[n_args][0] == '\''
+                        && arg_bufs[n_args][alen - 1u] == '\'') {
+                    memmove(arg_bufs[n_args], arg_bufs[n_args] + 1, alen - 2u);
+                    arg_bufs[n_args][alen - 2u] = '\0';
+                }
+                call_args[n_args].ptr = arg_bufs[n_args];
+                call_args[n_args].size = sizeof(arg_bufs[n_args]);
+                call_args[n_args].flags = IBMI_ARG_INOUT;
+                n_args++;
+            }
+            crc = ibmi_job_call_native(&sess->job, eff_lib, pgm_name,
+                                       n_args ? call_args : NULL, n_args,
+                                       err, sizeof(err));
+            elapsed_ms = monotonic_ms() - t0;
+            if (elapsed_ms < 0) {
+                elapsed_ms = 0;
+            }
+            {
+                size_t mi;
+                for (mi = msg_before; mi < sess->job.msgq.count; mi++) {
+                    const IbmiMsg *m = &sess->job.msgq.entries[mi];
+                    char mtext[64];
+                    size_t k, n;
+                    if (!m->active) {
+                        continue;
+                    }
+                    n = m->data_len < sizeof(mtext) - 1u
+                        ? m->data_len : sizeof(mtext) - 1u;
+                    for (k = 0; k < n; k++) {
+                        uint8_t b = m->data[k];
+                        mtext[k] = (b >= 0x20u && b <= 0x7Eu) ? (char)b : ' ';
+                    }
+                    mtext[n] = '\0';
+                    termd_printf_qcmd(sess, "  [%s] %s", m->msg_id, mtext);
+                    termd_log_job(sess, "MSG [%s] %s", m->msg_id, mtext);
+                }
+            }
+            if (crc != 0) {
+                termd_printf_qcmd(sess, "CALL %s (.so) failed (rc=%d): %s",
+                                  target_arg, crc, err);
+                termd_log_job(sess, "CALL %s (.so) FAILED rc=%d: %.40s",
+                              target_arg, crc, err);
+                termd_set_status(sess, 1, "Native CALL %s failed (rc=%d).",
+                                 target_arg, crc);
+                snprintf(kv, sizeof(kv), "kind=native_so target=%.80s rc=%d elapsed_ms=%ld",
+                         target_arg, crc, elapsed_ms);
+                termd_log(sess->cfg, "ERROR", "runtime", kv,
+                          "CALL %s (.so) failed: %s",
+                          target_arg, err[0] ? err : "non-zero return");
+                return -1;
+            }
+            termd_printf_qcmd(sess, "CALL %s (native .so) completed normally.",
+                              target_arg);
+            termd_log_job(sess, "CALL %s (.so) rc=0 (%ld ms)",
+                          target_arg, elapsed_ms);
+            termd_set_status(sess, 0, "Native CALL %s completed (rc=0).", target_arg);
+            snprintf(kv, sizeof(kv), "kind=native_so target=%.80s rc=0 elapsed_ms=%ld",
+                     target_arg, elapsed_ms);
+            termd_log(sess->cfg, "INFO", "runtime", kv,
+                      "CALL %s (native .so) completed normally", target_arg);
+            return 0;
+        }
+        if (winner_kind == 2) {
+            const char *pep_ptrs[16];
+            char pep_clean[16][256];
+            size_t n_pep = 0u;
+            int i;
+            for (i = 1; i < argc && n_pep < 16u; i++) {
+                const char *av = argv[i];
+                size_t alen;
+                if (strncasecmp(av, "PARM(", 5u) == 0) av += 5;
+                snprintf(pep_clean[n_pep], sizeof(pep_clean[n_pep]), "%s", av);
+                alen = strlen(pep_clean[n_pep]);
+                if (alen > 0u && pep_clean[n_pep][alen - 1u] == ')') {
+                    pep_clean[n_pep][--alen] = '\0';
+                }
+                if (alen >= 2u && pep_clean[n_pep][0] == '\''
+                        && pep_clean[n_pep][alen - 1u] == '\'') {
+                    memmove(pep_clean[n_pep], pep_clean[n_pep] + 1, alen - 2u);
+                    pep_clean[n_pep][alen - 2u] = '\0';
+                }
+                pep_ptrs[n_pep] = pep_clean[n_pep];
+                n_pep++;
+            }
+            if (winner_lib[0] != '\0') {
+                snprintf(expanded_target, sizeof(expanded_target), "%s/%s",
+                         winner_lib, pgm_name);
+            } else if (lib_hint != NULL && lib_hint[0] != '\0') {
+                snprintf(expanded_target, sizeof(expanded_target), "%s/%s",
+                         lib_hint, pgm_name);
+            } else {
+                copy_trunc(expanded_target, sizeof(expanded_target), pgm_name);
+            }
+            return spawn_ppcrun_for_call(sess, expanded_target,
+                                         n_pep > 0u ? pep_ptrs : NULL, n_pep);
+        }
+        (void)nrc;
     }
 
     termd_printf_qcmd(sess, "CPF2105: Program %s not found in *LIBL.",
@@ -3139,13 +3380,23 @@ static void refresh_mbr_rows(TermdSession *sess, const char *dir_arg)
             || strcasecmp(dir_arg, "*LIBL") == 0) {
         copy_trunc(resolved, sizeof(resolved), base);
     } else if (dir_arg[0] == '/') {
-        copy_trunc(resolved, sizeof(resolved), dir_arg);
+        if (termd_is_networked_mode(sess->mode)
+                && !termd_path_within_root(base, dir_arg)) {
+            copy_trunc(resolved, sizeof(resolved), base);
+        } else {
+            copy_trunc(resolved, sizeof(resolved), dir_arg);
+        }
     } else {
         struct stat st;
-        if (stat(dir_arg, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (!termd_is_networked_mode(sess->mode)
+                && stat(dir_arg, &st) == 0 && S_ISDIR(st.st_mode)) {
             copy_trunc(resolved, sizeof(resolved), dir_arg);
         } else {
             snprintf(resolved, sizeof(resolved), "%.250s/%.250s", base, dir_arg);
+            if (termd_is_networked_mode(sess->mode)
+                    && !termd_path_within_root(base, resolved)) {
+                copy_trunc(resolved, sizeof(resolved), base);
+            }
         }
     }
 
@@ -4736,6 +4987,9 @@ static int termd_session_init(TermdSession *sess, const TermdConfig *cfg,
     sess->client_in_fd = in_fd;
     sess->client_out_fd = out_fd;
     ibmi_job_init(&sess->job);
+    if (termd_is_networked_mode(mode)) {
+        sess->job.disallow_raw_paths = 1;
+    }
 
     if (cfg->user != NULL && cfg->user[0] != '\0') {
         ibmi_job_set_user(&sess->job, cfg->user);
@@ -5308,7 +5562,7 @@ static int http_extract_header(const char *req, const char *name,
                 vlen--;
             }
             if (vlen >= out_cap) {
-                return -1;
+                return -2;
             }
             memcpy(out, val, vlen);
             out[vlen] = '\0';
@@ -5320,6 +5574,24 @@ static int http_extract_header(const char *req, const char *name,
         line = eol + 2;
     }
     return -1;
+}
+
+static int termd_origin_matches_prefix(const char *origin, const char *prefix)
+{
+    size_t plen = strlen(prefix);
+    if (strncmp(origin, prefix, plen) != 0) return 0;
+    return (origin[plen] == '\0' || origin[plen] == ':') ? 1 : 0;
+}
+
+static int termd_is_local_origin(const char *origin)
+{
+    if (origin == NULL || origin[0] == '\0') return 0;
+    return termd_origin_matches_prefix(origin, "http://127.0.0.1")
+        || termd_origin_matches_prefix(origin, "http://localhost")
+        || termd_origin_matches_prefix(origin, "https://127.0.0.1")
+        || termd_origin_matches_prefix(origin, "https://localhost")
+        || termd_origin_matches_prefix(origin, "http://[::1]")
+        || termd_origin_matches_prefix(origin, "https://[::1]");
 }
 
 static int http_parse_content_length(const char *val, size_t *out)
@@ -5344,6 +5616,22 @@ static int http_parse_content_length(const char *val, size_t *out)
     return 0;
 }
 
+static int http_count_header(const char *hdr_buf, const char *name)
+{
+    size_t nlen = strlen(name);
+    const char *p = hdr_buf;
+    int count = 0;
+    while (p != NULL && *p != '\0') {
+        const char *nl = strstr(p, "\r\n");
+        if (nl == NULL || nl == p) break;
+        if (strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+            count++;
+        }
+        p = nl + 2;
+    }
+    return count;
+}
+
 static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
                                         char **body_out, size_t *body_len_out)
 {
@@ -5352,8 +5640,10 @@ static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
     size_t hdr_len = 0u;
     size_t leftover = 0u;
     char cl_str[64];
+    char te_str[64];
     size_t content_len = 0u;
     char *body = NULL;
+    long hdr_deadline = monotonic_ms() + 5000L;
 
     *body_out = NULL;
     *body_len_out = 0u;
@@ -5361,10 +5651,14 @@ static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
     while (total + 1u < hdr_cap) {
         struct pollfd pfd;
         ssize_t n;
+        long rem = hdr_deadline - monotonic_ms();
+        if (rem <= 0L) {
+            return HTTP_READ_ERR;
+        }
         pfd.fd = fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        if (poll(&pfd, 1, 5000) <= 0) {
+        if (poll(&pfd, 1, (int)rem) <= 0) {
             return HTTP_READ_ERR;
         }
         n = read(fd, hdr_buf + total, hdr_cap - 1u - total);
@@ -5389,6 +5683,11 @@ static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
     if (hdr_end == NULL) {
         return HTTP_READ_ERR;
     }
+    /* Reject Transfer-Encoding and duplicate Content-Length to avoid framing ambiguity. */
+    if (http_extract_header(hdr_buf, "Transfer-Encoding", te_str, sizeof(te_str)) == 0
+            || http_count_header(hdr_buf, "Content-Length") > 1) {
+        return HTTP_READ_BAD_LENGTH;
+    }
 
     if (http_extract_header(hdr_buf, "Content-Length",
                             cl_str, sizeof(cl_str)) == 0) {
@@ -5400,6 +5699,7 @@ static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
         }
         if (content_len > 0u) {
             size_t got = leftover < content_len ? leftover : content_len;
+            long body_deadline = monotonic_ms() + 15000L;
             body = (char *)malloc(content_len + 1u);
             if (body == NULL) {
                 return HTTP_READ_ERR;
@@ -5410,10 +5710,15 @@ static HttpReadStatus http_read_request(int fd, char *hdr_buf, size_t hdr_cap,
             while (got < content_len) {
                 struct pollfd pfd;
                 ssize_t n;
+                long rem = body_deadline - monotonic_ms();
+                if (rem <= 0L) {
+                    free(body);
+                    return HTTP_READ_ERR;
+                }
                 pfd.fd = fd;
                 pfd.events = POLLIN;
                 pfd.revents = 0;
-                if (poll(&pfd, 1, 5000) <= 0) {
+                if (poll(&pfd, 1, (int)rem) <= 0) {
                     free(body);
                     return HTTP_READ_ERR;
                 }
@@ -5709,6 +6014,8 @@ static int termd_handle_http_client(const TermdConfig *cfg,
     /* Enforce authentication on /api/ routes (fail-closed unless IBMI_API_TOKEN is
      * satisfied or --allow-unauthenticated-dev is explicitly opted in). */
     if (strncmp(target, "/api/", 5u) == 0) {
+        char origin_hdr[256];
+        char ctype_hdr[128];
         if (!termd_check_http_auth(cfg, req, target, 1)) {
             static const char unauth_tok[] =
                 "{\"ok\":false,\"error\":\"unauthorized: valid Bearer token required\"}";
@@ -5725,6 +6032,36 @@ static int termd_handle_http_client(const TermdConfig *cfg,
                       "rejected unauthenticated request to %.96s", log_path);
             return 0;
         }
+        /* Block cross-site browser CSRF in unauthenticated dev mode: if an Origin
+         * header is present (including overlong values), require application/json Content-Type. */
+        if (cfg->allow_unauthenticated_dev
+                && (cfg->api_token == NULL || cfg->api_token[0] == '\0')
+                && strcmp(method, "POST") == 0) {
+            int orig_rc = http_extract_header(req, "Origin", origin_hdr, sizeof(origin_hdr));
+            if (orig_rc == -2
+                    || (orig_rc == 0
+                        && (http_extract_header(req, "Content-Type", ctype_hdr, sizeof(ctype_hdr)) != 0
+                            || strncasecmp(ctype_hdr, "application/json", 16u) != 0))) {
+                static const char csrf_msg[] =
+                    "{\"ok\":false,\"error\":\"cross-origin POST requires Content-Type: application/json\"}";
+                free(body);
+                http_send_simple(client_fd, "403 Forbidden", "application/json",
+                                 csrf_msg, sizeof(csrf_msg) - 1u);
+                return 0;
+            }
+        }
+    }
+
+    /* Fail closed on /api/ routes when PostgreSQL is configured but pool is down. */
+    if (strncmp(target, "/api/", 5u) == 0
+            && cfg->pg_conninfo != NULL && cfg->pg_conninfo[0] != '\0'
+            && pg_pool == NULL) {
+        static const char pg_down_msg[] =
+            "{\"ok\":false,\"error\":\"PostgreSQL pool unavailable\"}";
+        free(body);
+        http_send_simple(client_fd, "503 Service Unavailable", "application/json",
+                         pg_down_msg, sizeof(pg_down_msg) - 1u);
+        return 0;
     }
 
     /* Lease an exclusive pooled PG connection on /readyz or /api/ routes so
@@ -5741,6 +6078,14 @@ static int termd_handle_http_client(const TermdConfig *cfg,
                                  pg_err, sizeof(pg_err)) != 0) {
             termd_log(cfg, "WARN", "rpc", "pg=acquire_failed",
                       "postgresql pool acquire failed: %s", pg_err);
+            if (strncmp(target, "/api/", 5u) == 0) {
+                static const char pg_busy_msg[] =
+                    "{\"ok\":false,\"error\":\"PostgreSQL pool acquire failed\"}";
+                free(body);
+                http_send_simple(client_fd, "503 Service Unavailable", "application/json",
+                                 pg_busy_msg, sizeof(pg_busy_msg) - 1u);
+                return 0;
+            }
         } else if (reconn) {
             ibmi_rpc_metrics_inc_pg_reconnect(rpc_metrics);
             termd_log(cfg, "INFO", "rpc", "pg=reconnected",
@@ -5759,6 +6104,10 @@ static int termd_handle_http_client(const TermdConfig *cfg,
     rcfg.pg = leased_pg;
     rcfg.spool_dir = cfg->spool_dir;
     rcfg.jobq_dir = cfg->jobq_dir;
+    rcfg.ppcrun_path = cfg->ppcrun_path;
+    rcfg.confine_paths = 1;
+    rcfg.enable_cl_build = cfg->enable_cl_build;
+    rcfg.sql_readonly = cfg->sql_readonly;
 
     if (ibmi_rpc_handle_http(&rcfg, rpc_metrics, method, target,
                              body, body_len, &rpc_resp) == 1) {
@@ -5825,6 +6174,18 @@ static int termd_handle_http_client(const TermdConfig *cfg,
             termd_log(cfg, "WARN", "5250", "mode=ws status=401",
                       "rejected unauthenticated WebSocket upgrade");
             return 1;
+        }
+        /* Block cross-site WebSocket hijacking (CSWSH) in unauthenticated dev mode. */
+        if (cfg->allow_unauthenticated_dev
+                && (cfg->api_token == NULL || cfg->api_token[0] == '\0')) {
+            char origin_hdr[256];
+            int orig_rc = http_extract_header(req, "Origin", origin_hdr, sizeof(origin_hdr));
+            if (orig_rc == -2 || (orig_rc == 0 && !termd_is_local_origin(origin_hdr))) {
+                static const char bad_orig[] = "Forbidden Origin\n";
+                http_send_simple(client_fd, "403 Forbidden", "text/plain",
+                                 bad_orig, sizeof(bad_orig) - 1u);
+                return 1;
+            }
         }
         (void)termd_ws_subprotocol_check(req, NULL, &has_ibmi5250);
         if (http_extract_header(req, "Upgrade", upgrade, sizeof(upgrade)) != 0
@@ -6210,6 +6571,12 @@ int main(int argc, char **argv)
     char env_libl_copy[4096];
     int i;
 
+    int bind_set = 0;
+    int max_conns_set = 0;
+    int pg_pool_max_set = 0;
+    int drain_ms_set = 0;
+    int web_file_set = 0;
+
     memset(&cfg, 0, sizeof(cfg));
     cfg.bind_host = "0.0.0.0";
     cfg.web_file = "ui/web/acs5250.html";
@@ -6248,6 +6615,7 @@ int main(int argc, char **argv)
                         TERMD_LIMIT_PG_POOL_MAX);
                 return 2;
             }
+            pg_pool_max_set = 1;
         } else if ((strcmp(argv[i], "--max-conns") == 0
                     || strcmp(argv[i], "--max-workers") == 0) && i + 1 < argc) {
             if (termd_parse_pos_size(argv[++i], 1u, TERMD_LIMIT_MAX_CONNS,
@@ -6256,6 +6624,7 @@ int main(int argc, char **argv)
                         TERMD_LIMIT_MAX_CONNS);
                 return 2;
             }
+            max_conns_set = 1;
         } else if (strcmp(argv[i], "--drain-ms") == 0 && i + 1 < argc) {
             size_t dms = 0u;
             if (termd_parse_pos_size(argv[++i], 50u, 120000u, &dms) != 0) {
@@ -6263,6 +6632,7 @@ int main(int argc, char **argv)
                 return 2;
             }
             cfg.drain_ms = (unsigned)dms;
+            drain_ms_set = 1;
         } else if (strcmp(argv[i], "--ppcrun") == 0 && i + 1 < argc) {
             cfg.ppcrun_path = argv[++i];
         } else if (strcmp(argv[i], "--src-dir") == 0 && i + 1 < argc) {
@@ -6273,8 +6643,10 @@ int main(int argc, char **argv)
             cfg.jobq_dir = argv[++i];
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             cfg.bind_host = argv[++i];
+            bind_set = 1;
         } else if (strcmp(argv[i], "--web-file") == 0 && i + 1 < argc) {
             cfg.web_file = argv[++i];
+            web_file_set = 1;
         } else if (strcmp(argv[i], "--headless") == 0) {
             cfg.headless = 1;
         } else if (strcmp(argv[i], "--tty") == 0) {
@@ -6303,6 +6675,10 @@ int main(int argc, char **argv)
             cfg.api_token = argv[++i];
         } else if (strcmp(argv[i], "--allow-unauthenticated-dev") == 0) {
             cfg.allow_unauthenticated_dev = 1;
+        } else if (strcmp(argv[i], "--enable-cl-build") == 0) {
+            cfg.enable_cl_build = 1;
+        } else if (strcmp(argv[i], "--sql-readonly") == 0) {
+            cfg.sql_readonly = 1;
         } else {
             fprintf(stderr, "ibmitermd: unknown option '%s'\n", argv[i]);
             usage(stderr);
@@ -6329,6 +6705,21 @@ int main(int argc, char **argv)
         const char *eau = getenv("IBMI_ALLOW_UNAUTHENTICATED_DEV");
         if (eau != NULL && strcmp(eau, "1") == 0) {
             cfg.allow_unauthenticated_dev = 1;
+        }
+    }
+    if (cfg.allow_unauthenticated_dev && !bind_set) {
+        cfg.bind_host = "127.0.0.1";
+    }
+    if (!cfg.enable_cl_build) {
+        const char *ecb = getenv("IBMI_ENABLE_CL_BUILD");
+        if (ecb != NULL && strcmp(ecb, "1") == 0) {
+            cfg.enable_cl_build = 1;
+        }
+    }
+    if (!cfg.sql_readonly) {
+        const char *esr = getenv("IBMI_SQL_READONLY");
+        if (esr != NULL && strcmp(esr, "1") == 0) {
+            cfg.sql_readonly = 1;
         }
     }
     if (cfg.user == NULL) {
@@ -6368,7 +6759,7 @@ int main(int argc, char **argv)
     {
         const char *emc = getenv("IBMI_MAX_CONNS");
         size_t v = 0u;
-        if (emc != NULL && emc[0] != '\0' && cfg.max_conns == TERMD_DEFAULT_MAX_CONNS
+        if (emc != NULL && emc[0] != '\0' && !max_conns_set
                 && termd_parse_pos_size(emc, 1u, TERMD_LIMIT_MAX_CONNS, &v) == 0) {
             cfg.max_conns = v;
         }
@@ -6376,7 +6767,7 @@ int main(int argc, char **argv)
     {
         const char *epm = getenv("IBMI_PG_POOL_MAX");
         size_t v = 0u;
-        if (epm != NULL && epm[0] != '\0' && cfg.pg_pool_max == TERMD_DEFAULT_PG_POOL_MAX
+        if (epm != NULL && epm[0] != '\0' && !pg_pool_max_set
                 && termd_parse_pos_size(epm, 1u, TERMD_LIMIT_PG_POOL_MAX, &v) == 0) {
             cfg.pg_pool_max = v;
         }
@@ -6384,7 +6775,7 @@ int main(int argc, char **argv)
     {
         const char *edm = getenv("IBMI_DRAIN_MS");
         size_t v = 0u;
-        if (edm != NULL && edm[0] != '\0' && cfg.drain_ms == TERMD_DEFAULT_DRAIN_MS
+        if (edm != NULL && edm[0] != '\0' && !drain_ms_set
                 && termd_parse_pos_size(edm, 50u, 120000u, &v) == 0) {
             cfg.drain_ms = (unsigned)v;
         }
@@ -6420,8 +6811,7 @@ int main(int argc, char **argv)
     }
     {
         const char *ew = getenv("IBMI_WEB_FILE");
-        if (ew != NULL && ew[0] != '\0'
-                && strcmp(cfg.web_file, "ui/web/acs5250.html") == 0) {
+        if (ew != NULL && ew[0] != '\0' && !web_file_set) {
             cfg.web_file = ew;
         }
     }

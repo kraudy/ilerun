@@ -30,6 +30,9 @@ typedef struct {
     const char *include_dir;   /* optional: directory containing ibmi_*.h headers */
     const char *libibmi_path;  /* optional: path to libibmi.a if linking standalone */
     int dry_run;               /* non-zero: validate/parse only without writing objects */
+    int confine_paths;         /* non-zero: confine SRCSTMF/TOSTMF//COPY under root dirs */
+    int disallow_host_build;   /* non-zero: reject compiler CL commands (CRTBND*, CRTSQL*, etc.) */
+    const char *tostmf_root;   /* optional: allowed root dir for TOSTMF writes when confined */
 } IbmiBuildCtx;
 
 typedef struct {

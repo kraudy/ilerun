@@ -83,6 +83,7 @@ typedef struct {
     int is_module;          /* 1 for CRTRPGMOD / *MODULE */
     int is_srvpgm;          /* 1 for *SRVPGM */
     int allow_unsupported;  /* 1 to permit legacy stubs with warning instead of sev-30 error */
+    int confine_paths;      /* 1 to confine /COPY & /INCLUDE resolution under src_root */
 } IbmiRpgCompileOpts;
 
 /* =========================================================================
@@ -601,6 +602,7 @@ typedef struct {
     uint8_t is_dtaara;
     uint8_t is_byte_backed;
     uint8_t is_auto_dim;
+    uint8_t is_based;
     uint32_t dim;
     uint32_t byte_size;
     unsigned line;
@@ -623,6 +625,7 @@ typedef struct {
     uint8_t is_nopass;
     uint8_t is_file_field;
     uint8_t is_dtaara;
+    uint8_t is_based;
     uint8_t is_ds_alias;    /* unqualified DS subfield or INDDS alias */
     uint8_t indds_pos;      /* 1..99 when mapped to an INDDS indicator */
     char dtaara_name[IBMI_IR_MAX_NAME];

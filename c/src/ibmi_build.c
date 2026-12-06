@@ -3,7 +3,12 @@
  * ZERO PowerPC-AS headers or symbols.
  * ZERO hidden process-global mutable state.
  */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "ibmi_build.h"
 #include "ibmi_batch.h"
@@ -1720,14 +1725,128 @@ static int resolve_lib_dir(const IbmiBuildCtx *ctx, const char *lib_hint,
     return -1;
 }
 
+static int is_safe_cl_lib_ident(const char *s)
+{
+    size_t i;
+    if (s == NULL || s[0] == '\0' || strlen(s) > 10u) {
+        return 0;
+    }
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) {
+        return 0;
+    }
+    for (i = 0u; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '@' || c == '#' || c == '$')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_safe_define_item(const char *s)
+{
+    size_t i = 0u;
+    if (s == NULL || s[0] == '\0') return 0;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    while (s[i] != '\0' && s[i] != '=') {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_')) return 0;
+        i++;
+    }
+    if (s[i] == '=') {
+        i++;
+        for (; s[i] != '\0'; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (!(isalnum(c) || c == '_' || c == '.' || c == '-' || c == '+')) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int path_is_within_root(const char *root, const char *cand,
+                               int must_exist)
+{
+    char real_root[PATH_MAX];
+    char real_target[PATH_MAX];
+    size_t rlen;
+
+    if (root == NULL || root[0] == '\0' || cand == NULL || cand[0] == '\0') {
+        return 0;
+    }
+    if (realpath(root, real_root) == NULL) {
+        return 0;
+    }
+    rlen = strlen(real_root);
+    if (must_exist) {
+        if (realpath(cand, real_target) == NULL) {
+            return 0;
+        }
+    } else {
+        char parent[PATH_MAX];
+        const char *sl = strrchr(cand, '/');
+        const char *base;
+        if (sl == NULL) {
+            snprintf(parent, sizeof(parent), ".");
+            base = cand;
+        } else if (sl == cand) {
+            snprintf(parent, sizeof(parent), "/");
+            base = sl + 1;
+        } else {
+            size_t plen = (size_t)(sl - cand);
+            if (plen >= sizeof(parent)) return 0;
+            memcpy(parent, cand, plen);
+            parent[plen] = '\0';
+            base = sl + 1;
+        }
+        if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0
+                || strchr(base, '/') != NULL) {
+            return 0;
+        }
+        if (realpath(parent, real_target) == NULL) {
+            return 0;
+        }
+    }
+    if (strcmp(real_target, real_root) == 0) {
+        return 1;
+    }
+    if (rlen == 1u && real_root[0] == '/') {
+        return real_target[0] == '/';
+    }
+    return strncmp(real_target, real_root, rlen) == 0
+        && real_target[rlen] == '/';
+}
+
 static int resolve_stmf_path(const IbmiBuildCtx *ctx, const char *stmf,
                              char *path_out, size_t path_cap,
                              char *err, size_t err_size)
 {
     char cand[PATH_MAX];
+    int confined = (ctx != NULL && ctx->confine_paths);
 
     if (stmf == NULL || stmf[0] == '\0') {
         seterr(err, err_size, "empty stream file path");
+        return -1;
+    }
+    if (confined) {
+        if (ctx->src_root == NULL || ctx->src_root[0] == '\0') {
+            seterr(err, err_size, "stream file access denied: no src_root configured");
+            return -1;
+        }
+        if (stmf[0] == '/') {
+            if (!path_is_within_root(ctx->src_root, stmf, 1) || !file_exists(stmf)) {
+                seterr(err, err_size, "stream file path outside configured src_root: %s", stmf);
+                return -1;
+            }
+            return copy_str(path_out, path_cap, stmf);
+        }
+        if (path_join2(cand, sizeof(cand), ctx->src_root, stmf) == 0
+                && file_exists(cand)
+                && path_is_within_root(ctx->src_root, cand, 1)) {
+            return copy_str(path_out, path_cap, cand);
+        }
+        seterr(err, err_size, "source stream file not found within src_root: %s", stmf);
         return -1;
     }
     if (stmf[0] == '/') {
@@ -3429,6 +3548,8 @@ static int compile_c_source(const IbmiBuildCtx *ctx, const char *c_path,
                             IbmiBuildResult *res)
 {
     char cc[PATH_MAX], inc_dir[PATH_MAX], inc_flag[PATH_MAX + 4];
+    char soname_flag[280];
+    char san_flag[128];
     char rpath_flag[PATH_MAX + 16];
     char extra_rpaths[16][PATH_MAX + 16];
     size_t extra_rpath_count = 0;
@@ -3466,11 +3587,33 @@ static int compile_c_source(const IbmiBuildCtx *ctx, const char *c_path,
             && !eq_ci(define_spec, "*NONE")) {
         if (ibmi_build_split_list(define_spec, define_items, 16u, &ndefines) == 0) {
             for (i = 0; i < ndefines && argc + 1u < 90u; i++) {
+                if (!is_safe_define_item(define_items[i])) {
+                    return res_fail(res, "CPD0074", 30, 0, orig_src,
+                                    "invalid DEFINE macro '%s'", define_items[i]);
+                }
                 if (snprintf(define_flags[i], sizeof(define_flags[i]), "-D%s",
                              define_items[i]) < (int)sizeof(define_flags[i])) {
                     argv[argc++] = define_flags[i];
                 }
             }
+        }
+    }
+    if (!is_module && strstr(cc, "tcc") == NULL && out_path != NULL) {
+        const char *sl = strrchr(out_path, '/');
+        const char *bn = (sl != NULL) ? (sl + 1) : out_path;
+        if (strstr(bn, ".srvpgm.so") != NULL
+                && snprintf(soname_flag, sizeof(soname_flag), "-Wl,-soname,%s", bn)
+                   < (int)sizeof(soname_flag)) {
+            argv[argc++] = soname_flag;
+        }
+    }
+    {
+        const char *san_env = getenv("IBMI_CC_SANITIZE");
+        if (san_env != NULL && san_env[0] != '\0' && strstr(cc, "tcc") == NULL
+                && snprintf(san_flag, sizeof(san_flag), "-fsanitize=%s", san_env)
+                   < (int)sizeof(san_flag)) {
+            argv[argc++] = san_flag;
+            argv[argc++] = (char *)"-fno-omit-frame-pointer";
         }
     }
     argv[argc++] = (char *)"-o";
@@ -3486,6 +3629,9 @@ static int compile_c_source(const IbmiBuildCtx *ctx, const char *c_path,
                                     &extra_count);
         for (i = 0; i < extra_count && argc + 4u < 120u; i++) {
             argv[argc++] = extra_inputs[i];
+        }
+        if (extra_count > 0u && strstr(cc, "tcc") == NULL && argc + 2u < 126u) {
+            argv[argc++] = (char *)"-Wl,-rpath,$ORIGIN";
         }
         if (rpath_dir != NULL && rpath_dir[0] != '\0'
                 && strstr(cc, "tcc") == NULL
@@ -4531,6 +4677,10 @@ static int cl_exec_single_runtime(IbmiBuildCtx *ctx, const char *stmt_text,
             if (ibmi_build_split_list(lib_raw, libs, 16u, &nlibs) == 0) {
                 for (i = 0; i < nlibs; i++) {
                     char ldir[PATH_MAX], spec[PATH_MAX + 40];
+                    if (!is_safe_cl_lib_ident(libs[i])) {
+                        return res_fail(step_res, "CPD0074", 30, 0, NULL,
+                                        "invalid library name '%s'", libs[i]);
+                    }
                     if (path_join2(ldir, sizeof(ldir), root, libs[i]) == 0
                             && dir_exists(ldir)
                             && snprintf(spec, sizeof(spec), "%s=%s",
@@ -4763,8 +4913,13 @@ static int cl_find_include_file(const IbmiBuildCtx *ctx, const char *cur_path,
     size_t nb = 0u, bi, si;
     static const char *const subdirs[] = { "", "includes", "QCLSRC", "qclsrc", "src" };
     struct stat st;
+    int confine = (ctx != NULL && ctx->confine_paths);
+    const char *root = (ctx != NULL && ctx->src_root != NULL && ctx->src_root[0] != '\0')
+                       ? ctx->src_root : NULL;
     if (inc_name == NULL || inc_name[0] == '\0') return -1;
+    if (confine && root == NULL) return -1;
     if (inc_name[0] == '/' && stat(inc_name, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (confine && !path_is_within_root(root, inc_name, 1)) return -1;
         return copy_str(out, cap, inc_name);
     }
     cur_dir[0] = '\0';
@@ -4773,13 +4928,17 @@ static int cl_find_include_file(const IbmiBuildCtx *ctx, const char *cur_path,
         if (sl != NULL && (size_t)(sl - cur_path) < sizeof(cur_dir)) {
             memcpy(cur_dir, cur_path, (size_t)(sl - cur_path));
             cur_dir[sl - cur_path] = '\0';
-            bases[nb++] = cur_dir;
+            if (!confine || path_is_within_root(root, cur_dir, 1)) {
+                bases[nb++] = cur_dir;
+            }
         }
     }
-    if (ctx != NULL && ctx->src_root != NULL && ctx->src_root[0] != '\0') {
-        bases[nb++] = ctx->src_root;
+    if (root != NULL) {
+        bases[nb++] = root;
     }
-    bases[nb++] = ".";
+    if (!confine) {
+        bases[nb++] = ".";
+    }
     for (bi = 0u; bi < nb; bi++) {
         for (si = 0u; si < sizeof(subdirs) / sizeof(subdirs[0]); si++) {
             char cand[PATH_MAX];
@@ -4789,6 +4948,7 @@ static int cl_find_include_file(const IbmiBuildCtx *ctx, const char *cur_path,
                 if (snprintf(cand, sizeof(cand), "%s/%s/%s", bases[bi], subdirs[si], inc_name) >= (int)sizeof(cand)) continue;
             }
             if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (confine && !path_is_within_root(root, cand, 1)) continue;
                 return copy_str(out, cap, cand);
             }
         }
@@ -6218,7 +6378,12 @@ static int cl_compile_to_c(const IbmiBuildCtx *ctx, const char *src_path,
         "        if (err && err_size) snprintf(err, err_size, \"NULL job\");\n"
         "        return -1;\n"
         "    }\n"
-        "    ibmi_build_ctx_init(&bctx, job);\n");
+        "    ibmi_build_ctx_init(&bctx, job);\n"
+        "    if (job->disallow_raw_paths) {\n"
+        "        bctx.confine_paths = 1;\n"
+        "        bctx.disallow_host_build = 1;\n"
+        "        if (job->spool_dir[0] != '\\0') bctx.tostmf_root = job->spool_dir;\n"
+        "    }\n");
 
     /* Bake compile-time src_root / cc_path / include_dir as fallbacks */
     sb_append(c_out, "    bctx.src_root = (env_src && env_src[0]) ? env_src : ");
@@ -7004,6 +7169,7 @@ static int compile_rpg_object(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     opts.allow_sql = allow_sql;
     opts.is_module = is_module;
     opts.is_srvpgm = is_srvpgm;
+    opts.confine_paths = ctx->confine_paths;
 
     ibmi_ir_module_init(&mod);
     rc = ibmi_rpg_parse(src_text, &opts, &mod);
@@ -7904,14 +8070,36 @@ static int cmd_cpysplf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     }
 
     if (has_stmf) {
+        char stmf_buf[PATH_MAX];
+        const char *eff_tostmf = tostmf;
+        if (ctx->confine_paths) {
+            const char *out_root = (ctx->tostmf_root != NULL && ctx->tostmf_root[0] != '\0')
+                                   ? ctx->tostmf_root : spool_dir;
+            struct stat st_root;
+            if (stat(out_root, &st_root) != 0) {
+                (void)mkdir(out_root, 0755);
+            }
+            if (tostmf[0] != '/') {
+                if (snprintf(stmf_buf, sizeof(stmf_buf), "%s/%s", out_root, tostmf) >= (int)sizeof(stmf_buf)) {
+                    free(content);
+                    return res_fail(res, "CPF3303", 30, 0, tostmf, "TOSTMF path too long");
+                }
+                eff_tostmf = stmf_buf;
+            }
+            if (!path_is_within_root(out_root, eff_tostmf, 0)) {
+                free(content);
+                return res_fail(res, "CPF3303", 30, 0, tostmf,
+                                "TOSTMF path outside permitted output directory");
+            }
+        }
         (void)copy_str(res->target_obj, sizeof(res->target_obj), meta.file_name);
         (void)copy_str(res->target_type, sizeof(res->target_type), "*SPLF");
-        (void)copy_str(res->output_path, sizeof(res->output_path), tostmf);
+        (void)copy_str(res->output_path, sizeof(res->output_path), eff_tostmf);
         if (!ctx->dry_run
-                && write_file_atomic(tostmf, content != NULL ? content : "",
+                && write_file_atomic(eff_tostmf, content != NULL ? content : "",
                                      content_len, err, sizeof(err)) != 0) {
             free(content);
-            return res_fail(res, "CPF3303", 30, 0, tostmf, "%s", err);
+            return res_fail(res, "CPF3303", 30, 0, eff_tostmf, "%s", err);
         }
     } else {
         char to_lib[32], to_obj[32], resolved_lib[32];
@@ -8029,6 +8217,25 @@ static int cmd_cvtsplpdf(IbmiBuildCtx *ctx, const IbmiBuildClParsed *p,
     }
     if (resolve_spool_dir(ctx, spool_dir, sizeof(spool_dir)) != 0) {
         return res_fail(res, "CPF3303", 30, 0, NULL, "spool directory path too long");
+    }
+    char stmf_buf[PATH_MAX];
+    if (ctx->confine_paths) {
+        const char *out_root = (ctx->tostmf_root != NULL && ctx->tostmf_root[0] != '\0')
+                               ? ctx->tostmf_root : spool_dir;
+        struct stat st_root;
+        if (stat(out_root, &st_root) != 0) {
+            (void)mkdir(out_root, 0755);
+        }
+        if (tostmf[0] != '/') {
+            if (snprintf(stmf_buf, sizeof(stmf_buf), "%s/%s", out_root, tostmf) >= (int)sizeof(stmf_buf)) {
+                return res_fail(res, "CPF3303", 30, 0, tostmf, "TOSTMF path too long");
+            }
+            tostmf = stmf_buf;
+        }
+        if (!path_is_within_root(out_root, tostmf, 0)) {
+            return res_fail(res, "CPF3303", 30, 0, tostmf,
+                            "TOSTMF path outside permitted output directory");
+        }
     }
 
     upper_copy_trunc(from_raw, res->target_obj, sizeof(res->target_obj));
@@ -8384,6 +8591,20 @@ int ibmi_build_exec_cl(IbmiBuildCtx *ctx, const char *cl_cmd,
     }
     (void)copy_str(out->command, sizeof(out->command), parsed.command);
 
+    if (ctx->disallow_host_build
+            && (eq_ci(parsed.command, "CRTBNDC")
+                || eq_ci(parsed.command, "CRTCMOD")
+                || eq_ci(parsed.command, "CRTPGM")
+                || eq_ci(parsed.command, "CRTSRVPGM")
+                || eq_ci(parsed.command, "CRTBNDCL")
+                || eq_ci(parsed.command, "CRTCLMOD")
+                || eq_ci(parsed.command, "CRTBNDRPG")
+                || eq_ci(parsed.command, "CRTRPGMOD")
+                || eq_ci(parsed.command, "CRTSQLRPGI"))) {
+        return res_fail(out, "CPF0006", 30, 0, NULL,
+                        "compiler command '%s' is disabled in networked runtime mode "
+                        "(enable with --enable-cl-build)", parsed.command);
+    }
     for (i = 0; i < sizeof(build_dispatch_table) / sizeof(build_dispatch_table[0]); i++) {
         if (eq_ci(build_dispatch_table[i].name, parsed.command)) {
             rc = build_dispatch_table[i].fn(ctx, &parsed, out);

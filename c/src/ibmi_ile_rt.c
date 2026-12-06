@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -639,20 +640,17 @@ int ibmi_rt_file_chain(IbmiRpgFile *f, const IbmiRpgKeyBuf *key)
         f->rrn = ord + 1u;
         f->found = 1;
         f->eof = 0;
-        f->equal = 1;
         f->error = 0;
         f->status = 0;
         return 0;
     }
     if (st == IBMI_STORE_NOT_FOUND || st == IBMI_STORE_EOF) {
         f->found = 0;
-        f->equal = 0;
         f->error = 0;
         f->status = 12;
         return 0;
     }
     f->found = 0;
-    f->equal = 0;
     f->error = 1;
     f->status = rt_status_from_store(st);
     return -1;
@@ -862,10 +860,18 @@ int ibmi_rt_file_delete(IbmiRpgFile *f)
     }
     st = ibmi_store_h_delete_rec(f->handle);
     if (st == IBMI_STORE_OK) {
+        f->found = 1;
         f->error = 0;
         f->status = 0;
         return 0;
     }
+    if (st == IBMI_STORE_NOT_FOUND) {
+        f->found = 0;
+        f->error = 1;
+        f->status = 1221;
+        return -1;
+    }
+    f->found = 0;
     f->error = 1;
     f->status = rt_status_from_store(st);
     return -1;
@@ -3167,6 +3173,7 @@ int ibmi_rt_sql_exec(IbmiRpgSql *sql, const char *sql_text,
                                   "no writable directory library in *LIBL");
                 return sql->sqlcode;
             }
+            ibmi_job_suspend_local_files(sql->job);
             if (ibmi_job_cmtctl_active(sql->job) && tbl[0] != '\0'
                     && strcmp(verb.text, "CREATE") != 0) {
                 IbmiStoreHandle *snap_h = NULL;
@@ -3179,6 +3186,7 @@ int ibmi_rt_sql_exec(IbmiRpgSql *sql, const char *sql_text,
             }
             exec_rc = ibmi_sql_exec_script(lib_dir, expanded, &stmts_run,
                                            err, sizeof(err));
+            ibmi_job_resume_local_files(sql->job);
         }
     }
 
@@ -4343,10 +4351,12 @@ static int rt_sql_exec_query(IbmiRpgSql *sql, const char *sql_text,
         memcpy(where_buf, q.where_start, wlen);
         where_buf[wlen] = '\0';
     }
+    ibmi_job_suspend_local_files(sql->job);
     if (ibmi_job_open_file(sql->job,
                            q.lib_name[0] ? q.lib_name : NULL,
                            q.table_name, IBMI_STORE_INPUT,
                            &h, err, sizeof(err)) != 0) {
+        ibmi_job_resume_local_files(sql->job);
         free(where_buf);
         free(expanded);
         rt_sql_set_status(sql, -204, "42704", 0, err);
@@ -4703,6 +4713,7 @@ cleanup:
     if (h != NULL) {
         (void)ibmi_job_close_file(sql->job, h);
     }
+    ibmi_job_resume_local_files(sql->job);
     free(where_buf);
     free(expanded);
     return ret_code;
@@ -5325,6 +5336,23 @@ int ibmi_rt_dtaara_in(IbmiJob *job, const char *lib_hint, const char *name,
         rt_seterr(err, err_size, "ile_rt: invalid arguments to dtaara_in");
         return -1;
     }
+    if (rt_eq_ci(name, "*LDA")) {
+        char tmp[1025];
+        if (ibmi_sql_cp037_to_ascii_trimmed(job->lda, sizeof(job->lda),
+                                            tmp, sizeof(tmp)) != 0) {
+            size_t k, len = sizeof(job->lda);
+            while (len > 0u && job->lda[len - 1u] == 0x40u) len--;
+            if (len >= cap) len = cap - 1u;
+            for (k = 0u; k < len; k++) {
+                uint32_t cp = ibmi_cp037[job->lda[k]];
+                out[k] = (cp >= 0x20u && cp <= 0x7Eu) ? (char)cp : ' ';
+            }
+            out[len] = '\0';
+            return 0;
+        }
+        snprintf(out, cap, "%s", tmp);
+        return 0;
+    }
     path[0] = '\0';
     rc = ibmi_libl_load_dtaara(&job->libl, lib_hint, name, &da, &is_native,
                                NULL, 0u, path, sizeof(path), err, err_size);
@@ -5530,6 +5558,16 @@ int ibmi_rt_dtaara_out(IbmiJob *job, const char *lib_hint, const char *name,
     if (value == NULL) {
         value = "";
     }
+    if (rt_eq_ci(name, "*LDA")) {
+        size_t k, vlen = strlen(value);
+        if (vlen > sizeof(job->lda)) vlen = sizeof(job->lda);
+        memset(job->lda, 0x40, sizeof(job->lda));
+        for (k = 0u; k < vlen; k++) {
+            uint8_t eb = ibmi_latin1_to_cp037[(unsigned char)value[k]];
+            job->lda[k] = eb ? eb : 0x40u;
+        }
+        return 0;
+    }
     if (rt_resolve_dtaara_write_path(job, lib_hint, name, path, sizeof(path),
                                      existing, sizeof(existing),
                                      err, err_size) != 0) {
@@ -5591,6 +5629,11 @@ int ibmi_rt_dtaara_out_num(IbmiJob *job, const char *lib_hint, const char *name,
         rt_seterr(err, err_size, "ile_rt: invalid arguments to dtaara_out_num");
         return -1;
     }
+    if (rt_eq_ci(name, "*LDA")) {
+        char buf[64];
+        ibmi_rt_fmt_dec(val_i64, src_scale, buf, sizeof(buf));
+        return ibmi_rt_dtaara_out(job, lib_hint, name, buf, err, err_size);
+    }
     if (rt_resolve_dtaara_write_path(job, lib_hint, name, path, sizeof(path),
                                      existing, sizeof(existing),
                                      err, err_size) != 0) {
@@ -5634,6 +5677,10 @@ int ibmi_rt_dtaara_out_num128(IbmiJob *job, const char *lib_hint, const char *na
     if (job == NULL || name == NULL || name[0] == '\0') {
         rt_seterr(err, err_size, "ile_rt: invalid arguments to dtaara_out_num128");
         return -1;
+    }
+    if (rt_eq_ci(name, "*LDA")) {
+        ibmi_rt_fmt_dec128(val_i128, src_scale, numbuf, sizeof(numbuf));
+        return ibmi_rt_dtaara_out(job, lib_hint, name, numbuf, err, err_size);
     }
     if (rt_resolve_dtaara_write_path(job, lib_hint, name, path, sizeof(path),
                                      existing, sizeof(existing),
@@ -5726,35 +5773,77 @@ static int rt_date_add_unit(const char *iso_in, IbmiDtUnit unit,
     return ibmi_sql_cp037_to_ascii_trimmed(eb_out, 10u, out, 11u);
 }
 
+static void rt_current_iso_timestamp(const IbmiJob *job, char out[27])
+{
+    if (job != NULL && job->timestamp_explicit
+            && ibmi_dt_valid_iso_timestamp(job->iso_timestamp)) {
+        memcpy(out, job->iso_timestamp, 26u);
+        out[26] = '\0';
+        return;
+    }
+    {
+        struct timespec ts;
+        struct tm tm_utc;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0
+                && gmtime_r(&ts.tv_sec, &tm_utc) != NULL) {
+            char tmp[64];
+            long usec = ts.tv_nsec / 1000L;
+            if (usec < 0L) usec = 0L;
+            if (usec > 999999L) usec = 999999L;
+            snprintf(tmp, sizeof(tmp),
+                     "%04u-%02u-%02u-%02u.%02u.%02u.%06ld",
+                     (unsigned)(tm_utc.tm_year + 1900) % 10000u,
+                     (unsigned)(tm_utc.tm_mon + 1) % 100u,
+                     (unsigned)tm_utc.tm_mday % 100u,
+                     (unsigned)tm_utc.tm_hour % 100u,
+                     (unsigned)tm_utc.tm_min % 100u,
+                     (unsigned)tm_utc.tm_sec % 100u,
+                     usec);
+            memcpy(out, tmp, 26u);
+            out[26] = '\0';
+            return;
+        }
+    }
+    if (job != NULL && ibmi_dt_valid_iso_timestamp(job->iso_timestamp)) {
+        memcpy(out, job->iso_timestamp, 26u);
+        out[26] = '\0';
+        return;
+    }
+    memcpy(out, "2026-01-01-00.00.00.000000", 27u);
+}
+
 int ibmi_rt_date_now(const IbmiJob *job, char out[11])
 {
-    const char *ts;
+    char ts[27];
     if (out == NULL) {
         return -1;
     }
-    ts = (job != NULL && job->iso_timestamp[0] != '\0')
-        ? job->iso_timestamp : "2026-01-01-00.00.00.000000";
-    if (!ibmi_dt_valid_iso_timestamp(ts)) {
-        snprintf(out, 11u, "%s", "2026-01-01");
-        return -1;
-    }
+    rt_current_iso_timestamp(job, ts);
     memcpy(out, ts, 10u);
     out[10] = '\0';
     return 0;
 }
 
-int ibmi_rt_time_now(const IbmiJob *job, char out[9])
+int ibmi_rt_job_date(const IbmiJob *job, char out[11])
 {
-    const char *ts;
     if (out == NULL) {
         return -1;
     }
-    ts = (job != NULL && job->iso_timestamp[0] != '\0')
-        ? job->iso_timestamp : "2026-01-01-00.00.00.000000";
-    if (!ibmi_dt_valid_iso_timestamp(ts)) {
-        snprintf(out, 9u, "%s", "00.00.00");
+    if (job != NULL && ibmi_dt_valid_iso_timestamp(job->iso_timestamp)) {
+        memcpy(out, job->iso_timestamp, 10u);
+        out[10] = '\0';
+        return 0;
+    }
+    return ibmi_rt_date_now(job, out);
+}
+
+int ibmi_rt_time_now(const IbmiJob *job, char out[9])
+{
+    char ts[27];
+    if (out == NULL) {
         return -1;
     }
+    rt_current_iso_timestamp(job, ts);
     memcpy(out, ts + 11u, 8u);
     out[8] = '\0';
     return 0;
@@ -5762,13 +5851,10 @@ int ibmi_rt_time_now(const IbmiJob *job, char out[9])
 
 int ibmi_rt_timestamp_now(const IbmiJob *job, char out[27])
 {
-    const char *ts;
     if (out == NULL) {
         return -1;
     }
-    ts = (job != NULL && job->iso_timestamp[0] != '\0')
-        ? job->iso_timestamp : "2026-01-01-00.00.00.000000";
-    snprintf(out, 27u, "%s", ts);
+    rt_current_iso_timestamp(job, out);
     return 0;
 }
 
@@ -7400,12 +7486,14 @@ int ibmi_rt_qcmdexc(IbmiJob *job, const char *cmd, size_t cmd_len,
     memset(&parsed, 0, sizeof(parsed));
     perr[0] = '\0';
 
+    ibmi_job_suspend_local_files(job);
     if (!has_sep && ibmi_build_parse_cl(trimmed, &parsed, perr, sizeof(perr)) == 0
             && ibmi_build_is_command(parsed.command)) {
         rc = ibmi_build_exec_cl(&bctx, trimmed, &res);
     } else {
         rc = ibmi_build_exec_cl_script(&bctx, trimmed, &res, NULL, NULL);
     }
+    ibmi_job_resume_local_files(job);
 
     free(heap_buf);
     if (rc != 0) {
@@ -7492,18 +7580,9 @@ int ibmi_rt_call_pgm(IbmiJob *job, const char *lib_hint, const char *pgm_name,
 
 static uint8_t rt_ds_ascii_to_cp037(uint8_t c)
 {
-    size_t j;
     if (c >= 0x20u && c <= 0x7Eu) {
-        for (j = 0x40u; j < 256u; j++) {
-            if (ibmi_cp037[j] == c) {
-                return (uint8_t)j;
-            }
-        }
-        for (j = 0u; j < 0x40u; j++) {
-            if (ibmi_cp037[j] == c) {
-                return (uint8_t)j;
-            }
-        }
+        uint8_t eb = ibmi_latin1_to_cp037[c];
+        return eb != 0u ? eb : 0x40u;
     }
     return 0x40u;
 }
@@ -8005,4 +8084,166 @@ void ibmi_rt_file_copy_ds_to_rec(IbmiRpgFile *f,
     if (rlen > n) {
         memset(f->rec + n, 0x40, rlen - n);
     }
+}
+
+static int rt_lookup_str_cmp(const char *a, const char *b)
+{
+    size_t la = a ? strlen(a) : 0u;
+    size_t lb = b ? strlen(b) : 0u;
+    size_t i, m;
+    while (la > 0u && a[la - 1u] == ' ') la--;
+    while (lb > 0u && b[lb - 1u] == ' ') lb--;
+    m = la < lb ? la : lb;
+    for (i = 0u; i < m; i++) {
+        uint8_t ca = ibmi_latin1_to_cp037[(unsigned char)a[i]];
+        uint8_t cb = ibmi_latin1_to_cp037[(unsigned char)b[i]];
+        if (ca != cb) return (int)ca - (int)cb;
+        if ((unsigned char)a[i] != (unsigned char)b[i]) {
+            return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        }
+    }
+    if (la != lb) return la < lb ? -1 : 1;
+    return 0;
+}
+
+ibmi_i128_t ibmi_rt_lookup_str(const char *needle, const char *arr_base,
+                               size_t stride, size_t max_elems, int cmp_mode,
+                               ibmi_i128_t start_pos, ibmi_i128_t count)
+{
+    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;
+    size_t lim;
+    const char *nd = needle ? needle : "";
+    size_t i, best = 0u;
+    if (arr_base == NULL || stride == 0u || count <= 0) return 0;
+    lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;
+    for (i = sp; i < lim; i++) {
+        const char *el = arr_base + i * stride;
+        int c = rt_lookup_str_cmp(el, nd);
+        if (cmp_mode == 0) {
+            if (c == 0) return (ibmi_i128_t)(i + 1u);
+        } else if (cmp_mode == 1) {
+            if (c < 0 && (best == 0u || rt_lookup_str_cmp(el, arr_base + (best - 1u) * stride) > 0)) best = i + 1u;
+        } else if (cmp_mode == 2) {
+            if (c == 0) return (ibmi_i128_t)(i + 1u);
+            if (c < 0 && (best == 0u || rt_lookup_str_cmp(el, arr_base + (best - 1u) * stride) > 0)) best = i + 1u;
+        } else if (cmp_mode == 3) {
+            if (c > 0 && (best == 0u || rt_lookup_str_cmp(el, arr_base + (best - 1u) * stride) < 0)) best = i + 1u;
+        } else if (cmp_mode == 4) {
+            if (c == 0) return (ibmi_i128_t)(i + 1u);
+            if (c > 0 && (best == 0u || rt_lookup_str_cmp(el, arr_base + (best - 1u) * stride) < 0)) best = i + 1u;
+        }
+    }
+    return (ibmi_i128_t)best;
+}
+
+ibmi_i128_t ibmi_rt_lookup_ds_str(const char *needle, const uint8_t *raw,
+                                  size_t raw_len, size_t base_off,
+                                  size_t elem_len, size_t stride,
+                                  size_t max_elems, int is_varchar, int cmp_mode,
+                                  ibmi_i128_t start_pos, ibmi_i128_t count)
+{
+    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;
+    size_t lim;
+    const char *nd = needle ? needle : "";
+    size_t cap = elem_len + 1u, i, best = 0u;
+    char stack_cur[512], stack_best[512];
+    char *cur, *bst;
+    if (raw == NULL || elem_len == 0u || stride == 0u || count <= 0) return 0;
+    lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;
+    cur = (cap <= sizeof(stack_cur)) ? stack_cur : (char *)malloc(cap);
+    bst = (cap <= sizeof(stack_best)) ? stack_best : (char *)malloc(cap);
+    if (cur == NULL || bst == NULL) {
+        if (cur != stack_cur) free(cur);
+        if (bst != stack_best) free(bst);
+        return 0;
+    }
+    for (i = sp; i < lim; i++) {
+        int c;
+        if (is_varchar) {
+            size_t vcap = elem_len >= 2u ? elem_len - 2u : 0u;
+            ibmi_rt_ds_get_varchar(raw, raw_len, base_off + i * stride, vcap, cur, cap);
+        } else {
+            ibmi_rt_ds_get_char(raw, raw_len, base_off + i * stride, elem_len, cur, cap);
+        }
+        c = rt_lookup_str_cmp(cur, nd);
+        if (cmp_mode == 0) {
+            if (c == 0) { best = i + 1u; break; }
+        } else if (cmp_mode == 1) {
+            if (c < 0 && (best == 0u || rt_lookup_str_cmp(cur, bst) > 0)) { best = i + 1u; memcpy(bst, cur, cap); }
+        } else if (cmp_mode == 2) {
+            if (c == 0) { best = i + 1u; break; }
+            if (c < 0 && (best == 0u || rt_lookup_str_cmp(cur, bst) > 0)) { best = i + 1u; memcpy(bst, cur, cap); }
+        } else if (cmp_mode == 3) {
+            if (c > 0 && (best == 0u || rt_lookup_str_cmp(cur, bst) < 0)) { best = i + 1u; memcpy(bst, cur, cap); }
+        } else if (cmp_mode == 4) {
+            if (c == 0) { best = i + 1u; break; }
+            if (c > 0 && (best == 0u || rt_lookup_str_cmp(cur, bst) < 0)) { best = i + 1u; memcpy(bst, cur, cap); }
+        }
+    }
+    if (cur != stack_cur) free(cur);
+    if (bst != stack_best) free(bst);
+    return (ibmi_i128_t)best;
+}
+
+ibmi_i128_t ibmi_rt_lookup_ds_num(ibmi_i128_t needle, const uint8_t *raw,
+                                  size_t raw_len, size_t base_off,
+                                  int nkind, unsigned digits, unsigned scale,
+                                  size_t elem_len, size_t stride,
+                                  size_t max_elems, int cmp_mode,
+                                  ibmi_i128_t start_pos, ibmi_i128_t count)
+{
+    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;
+    size_t lim;
+    size_t i, best = 0u;
+    ibmi_i128_t bval = 0;
+    if (raw == NULL || stride == 0u || count <= 0) return 0;
+    lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;
+    for (i = sp; i < lim; i++) {
+        size_t off = base_off + i * stride;
+        ibmi_i128_t v = (nkind == 1) ? ibmi_rt_ds_get_packed128(raw, raw_len, off, digits, scale, scale)
+                      : (nkind == 2) ? ibmi_rt_ds_get_zoned128(raw, raw_len, off, digits, scale, scale)
+                      : (ibmi_i128_t)ibmi_rt_ds_get_int(raw, raw_len, off, elem_len, nkind == 4);
+        if (cmp_mode == 0) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+        } else if (cmp_mode == 1) {
+            if (v < needle && (best == 0u || v > bval)) { best = i + 1u; bval = v; }
+        } else if (cmp_mode == 2) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+            if (v < needle && (best == 0u || v > bval)) { best = i + 1u; bval = v; }
+        } else if (cmp_mode == 3) {
+            if (v > needle && (best == 0u || v < bval)) { best = i + 1u; bval = v; }
+        } else if (cmp_mode == 4) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+            if (v > needle && (best == 0u || v < bval)) { best = i + 1u; bval = v; }
+        }
+    }
+    return (ibmi_i128_t)best;
+}
+
+ibmi_i128_t ibmi_rt_lookup_num(ibmi_i128_t needle, const ibmi_i128_t *arr,
+                               size_t max_elems, int cmp_mode,
+                               ibmi_i128_t start_pos, ibmi_i128_t count)
+{
+    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;
+    size_t lim;
+    size_t i, best = 0u;
+    if (arr == NULL || count <= 0) return 0;
+    lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;
+    for (i = sp; i < lim; i++) {
+        ibmi_i128_t v = arr[i];
+        if (cmp_mode == 0) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+        } else if (cmp_mode == 1) {
+            if (v < needle && (best == 0u || v > arr[best - 1u])) best = i + 1u;
+        } else if (cmp_mode == 2) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+            if (v < needle && (best == 0u || v > arr[best - 1u])) best = i + 1u;
+        } else if (cmp_mode == 3) {
+            if (v > needle && (best == 0u || v < arr[best - 1u])) best = i + 1u;
+        } else if (cmp_mode == 4) {
+            if (v == needle) return (ibmi_i128_t)(i + 1u);
+            if (v > needle && (best == 0u || v < arr[best - 1u])) best = i + 1u;
+        }
+    }
+    return (ibmi_i128_t)best;
 }

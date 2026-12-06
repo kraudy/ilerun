@@ -297,6 +297,11 @@ int ibmi_store_h_local_reload(IbmiStoreHandle *h, char *err, size_t err_size);
  * Returns 0 on success (or non-local/clean handle), -1 on I/O error. */
 int ibmi_store_h_local_flush(IbmiStoreHandle *h, char *err, size_t err_size);
 
+/* Flush dirty buffers and release local flock before same-job child CALL/SQL/CL,
+ * then re-acquire lock and reload newer disk generation on resume. */
+int ibmi_store_h_local_suspend(IbmiStoreHandle *h, char *err, size_t err_size);
+int ibmi_store_h_local_resume(IbmiStoreHandle *h, char *err, size_t err_size);
+
 /* ---- PostgreSQL Backend (lazy dlopen libpq.so.5 / libpq.so) ---- */
 
 typedef struct IbmiPgClient IbmiPgClient;

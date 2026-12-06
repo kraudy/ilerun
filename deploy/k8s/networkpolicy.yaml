@@ -16,13 +16,29 @@ spec:
     - Ingress
     - Egress
   ingress:
-    - ports:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ibmi-nginx
+              app.kubernetes.io/component: gateway
+      ports:
         - protocol: TCP
           port: 8080
         - protocol: TCP
           port: 5250
         - protocol: TCP
           port: 2323
+    # Allow in-cluster Prometheus scraping of :8080/metrics (Nginx blocks /metrics).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
   egress:
     - ports:
         - protocol: UDP

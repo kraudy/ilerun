@@ -448,6 +448,41 @@ int ibmi_store_h_local_flush(IbmiStoreHandle *h, char *err, size_t err_size)
     return ibmi_store_flush(c->store, err, err_size) == IBMI_STORE_OK ? 0 : -1;
 }
 
+int ibmi_store_h_local_suspend(IbmiStoreHandle *h, char *err, size_t err_size)
+{
+    LocalStoreCtx *c;
+    if (err != NULL && err_size > 0u) {
+        err[0] = '\0';
+    }
+    if (h == NULL || h->kind != IBMI_BACKEND_LOCAL || h->ctx == NULL) {
+        return 0;
+    }
+    c = (LocalStoreCtx *)h->ctx;
+    if (c->store == NULL) {
+        return 0;
+    }
+    if (ibmi_store_flush(c->store, err, err_size) != IBMI_STORE_OK) {
+        return -1;
+    }
+    return ibmi_store_suspend(c->store) == IBMI_STORE_OK ? 0 : -1;
+}
+
+int ibmi_store_h_local_resume(IbmiStoreHandle *h, char *err, size_t err_size)
+{
+    LocalStoreCtx *c;
+    if (err != NULL && err_size > 0u) {
+        err[0] = '\0';
+    }
+    if (h == NULL || h->kind != IBMI_BACKEND_LOCAL || h->ctx == NULL) {
+        return 0;
+    }
+    c = (LocalStoreCtx *)h->ctx;
+    if (c->store == NULL) {
+        return 0;
+    }
+    return ibmi_store_resume(c->store, err, err_size) == IBMI_STORE_OK ? 0 : -1;
+}
+
 /* =========================================================================
  * Pure Key-Encoding, Layout JSON, and SQL DDL Helpers (Unit-Testable)
  * ========================================================================= */
@@ -3063,6 +3098,76 @@ static int pg_emit_tok_range(PgSqlEmit *e, const PgTok *toks,
             }
         }
 
+        /* Rewrite DB2 CAST(expr AS DEC[IMAL]/NUMERIC(p[, s])) ->
+         * CAST(TRUNC(CAST(expr AS NUMERIC), s) AS NUMERIC(p[, s])) for exact
+         * Db2 truncation-toward-zero parity (PostgreSQL CAST rounds half-up). */
+        if (pg_tok_ieq(t, "CAST") && i + 4u < end && toks[i + 1u].kind == PGT_LPAREN) {
+            size_t j = i + 2u;
+            size_t as_idx = SIZE_MAX;
+            int sd = 1;
+            while (j < end && sd > 0) {
+                if (toks[j].kind == PGT_LPAREN) sd++;
+                else if (toks[j].kind == PGT_RPAREN) sd--;
+                else if (sd == 1 && pg_tok_ieq(&toks[j], "AS")) {
+                    as_idx = j;
+                }
+                if (sd > 0) j++;
+            }
+            if (sd == 0 && as_idx != SIZE_MAX && as_idx > i + 2u
+                    && as_idx + 4u <= j
+                    && (pg_tok_ieq(&toks[as_idx + 1u], "DEC")
+                        || pg_tok_ieq(&toks[as_idx + 1u], "DECIMAL")
+                        || pg_tok_ieq(&toks[as_idx + 1u], "NUMERIC"))
+                    && toks[as_idx + 2u].kind == PGT_LPAREN
+                    && toks[j - 1u].kind == PGT_RPAREN) {
+                size_t p_tok = as_idx + 3u;
+                size_t s_tok = SIZE_MAX;
+                int ok_ps = 0;
+                if (p_tok + 1u == j - 1u && toks[p_tok].kind == PGT_NUMBER) {
+                    ok_ps = 1;
+                } else if (p_tok + 3u == j - 1u
+                           && toks[p_tok].kind == PGT_NUMBER
+                           && toks[p_tok + 1u].kind == PGT_COMMA
+                           && toks[p_tok + 2u].kind == PGT_NUMBER) {
+                    s_tok = p_tok + 2u;
+                    ok_ps = 1;
+                }
+                if (ok_ps) {
+                    if (pg_emit_cstr(e, "CAST(TRUNC(CAST(", 1, 0, 0) != 0
+                            || pg_emit_tok_range(e, toks, i + 2u, as_idx, tables, ntables,
+                                                 param_count, depth + 1) != 0
+                            || pg_emit_cstr(e, " AS NUMERIC), ", 0, 0, 0) != 0) {
+                        return -1;
+                    }
+                    if (s_tok != SIZE_MAX) {
+                        if (pg_emit_raw(e, toks[s_tok].start, toks[s_tok].len,
+                                        0, 0, 1) != 0) {
+                            return -1;
+                        }
+                    } else if (pg_emit_cstr(e, "0", 0, 0, 1) != 0) {
+                        return -1;
+                    }
+                    if (pg_emit_cstr(e, ") AS NUMERIC(", 0, 0, 0) != 0
+                            || pg_emit_raw(e, toks[p_tok].start, toks[p_tok].len,
+                                           0, 0, 1) != 0) {
+                        return -1;
+                    }
+                    if (s_tok != SIZE_MAX) {
+                        if (pg_emit_cstr(e, ", ", 0, 0, 0) != 0
+                                || pg_emit_raw(e, toks[s_tok].start, toks[s_tok].len,
+                                               0, 0, 1) != 0) {
+                            return -1;
+                        }
+                    }
+                    if (pg_emit_cstr(e, "))", 0, 1, 1) != 0) {
+                        return -1;
+                    }
+                    i = j + 1u;
+                    continue;
+                }
+            }
+        }
+
         /* Rewrite DB2 DEC(expr, p[, s]) / DECIMAL(expr, p[, s]) ->
          * CAST(TRUNC(CAST(expr AS NUMERIC), s) AS NUMERIC(p[, s]))
          * Db2 for i truncates toward zero on DEC()/DECIMAL(); PostgreSQL's bare
@@ -3377,7 +3482,7 @@ static int pg_is_table_intro_kw(const PgTok *tok)
     return pg_tok_ieq(tok, "FROM") || pg_tok_ieq(tok, "JOIN")
         || pg_tok_ieq(tok, "INTO") || pg_tok_ieq(tok, "UPDATE")
         || pg_tok_ieq(tok, "TABLE") || pg_tok_ieq(tok, "ONLY")
-        || pg_tok_ieq(tok, "LATERAL");
+        || pg_tok_ieq(tok, "LATERAL") || pg_tok_ieq(tok, "USING");
 }
 
 static int pg_is_forbidden_schema_or_table(const char *norm)
@@ -3386,10 +3491,12 @@ static int pg_is_forbidden_schema_or_table(const char *norm)
         return 0;
     }
     return strncmp(norm, "pg_", 3u) == 0
+        || strncmp(norm, "_ibmi_", 6u) == 0
         || strcmp(norm, "information_schema") == 0;
 }
 
-static int pg_is_forbidden_sys_tok_at(const PgTok *toks, size_t ntoks, size_t i)
+static int pg_is_forbidden_sys_tok_at(const PgTok *toks, size_t ntoks, size_t i,
+                                      int in_from_clause)
 {
     char norm[64];
     int is_call;
@@ -3398,11 +3505,13 @@ static int pg_is_forbidden_sys_tok_at(const PgTok *toks, size_t ntoks, size_t i)
     if (!pg_norm_sys_tok(&toks[i], norm)) {
         return 0;
     }
-    /* Always reject PostgreSQL internal catalog/temp/information schemas anywhere. */
+    /* Always reject PostgreSQL internal catalog/temp/information schemas and
+     * ilerun internal metadata/queue/spool tables (_ibmi_*) anywhere. */
     if (strcmp(norm, "pg_catalog") == 0 || strcmp(norm, "pg_toast") == 0
             || strcmp(norm, "pg_temp") == 0 || strcmp(norm, "pg_global") == 0
             || strncmp(norm, "pg_temp_", 8u) == 0
             || strncmp(norm, "pg_toast_temp_", 14u) == 0
+            || strncmp(norm, "_ibmi_", 6u) == 0
             || strcmp(norm, "information_schema") == 0) {
         return 1;
     }
@@ -3410,12 +3519,15 @@ static int pg_is_forbidden_sys_tok_at(const PgTok *toks, size_t ntoks, size_t i)
     is_call = (i + 1u < ntoks && toks[i + 1u].kind == PGT_LPAREN);
     is_schema_or_rel = (i + 1u < ntoks && toks[i + 1u].kind == PGT_DOT)
                     || (i > 0u && pg_is_table_intro_kw(&toks[i - 1u]))
+                    || (in_from_clause && i > 0u && toks[i - 1u].kind == PGT_COMMA)
                     || (i >= 3u
                         && (toks[i - 1u].kind == PGT_DOT
                             || toks[i - 1u].kind == PGT_SLASH)
-                        && pg_is_table_intro_kw(&toks[i - 3u]));
+                        && (pg_is_table_intro_kw(&toks[i - 3u])
+                            || (in_from_clause && toks[i - 3u].kind == PGT_COMMA)));
 
-    /* Reject pg_* system tables/views in schema/relation position (e.g. FROM pg_authid). */
+    /* Reject pg_* system tables/views in schema/relation position (e.g. FROM pg_authid
+     * or comma-joined FROM t1, pg_roles). */
     if (is_schema_or_rel && strncmp(norm, "pg_", 3u) == 0) {
         return 1;
     }
@@ -3440,8 +3552,37 @@ static int pg_check_forbidden_sys_tokens(const PgTok *toks, size_t ntoks,
                                          char *err, size_t err_size)
 {
     size_t i;
+    int from_depth[32];
+    int depth = 0;
+    memset(from_depth, 0, sizeof(from_depth));
     for (i = 0u; i < ntoks; i++) {
-        if (pg_is_forbidden_sys_tok_at(toks, ntoks, i)) {
+        int cur_in_from = (depth >= 0 && depth < 32) ? from_depth[depth] : 0;
+        if (toks[i].kind == PGT_LPAREN) {
+            depth++;
+            if (depth > 0 && depth < 32) {
+                from_depth[depth] = 0;
+            }
+        } else if (toks[i].kind == PGT_RPAREN) {
+            if (depth > 0) {
+                if (depth < 32) from_depth[depth] = 0;
+                depth--;
+            }
+        } else if (depth >= 0 && depth < 32) {
+            if (pg_tok_ieq(&toks[i], "FROM") || pg_tok_ieq(&toks[i], "USING")) {
+                from_depth[depth] = 1;
+                cur_in_from = 1;
+            } else if (pg_tok_ieq(&toks[i], "WHERE") || pg_tok_ieq(&toks[i], "GROUP")
+                    || pg_tok_ieq(&toks[i], "ORDER") || pg_tok_ieq(&toks[i], "HAVING")
+                    || pg_tok_ieq(&toks[i], "LIMIT") || pg_tok_ieq(&toks[i], "OFFSET")
+                    || pg_tok_ieq(&toks[i], "FETCH") || pg_tok_ieq(&toks[i], "UNION")
+                    || pg_tok_ieq(&toks[i], "INTERSECT") || pg_tok_ieq(&toks[i], "EXCEPT")
+                    || pg_tok_ieq(&toks[i], "RETURNING") || pg_tok_ieq(&toks[i], "SET")
+                    || pg_tok_ieq(&toks[i], "VALUES") || pg_tok_ieq(&toks[i], "SELECT")) {
+                from_depth[depth] = 0;
+                cur_in_from = 0;
+            }
+        }
+        if (pg_is_forbidden_sys_tok_at(toks, ntoks, i, cur_in_from)) {
             seterr(err, err_size,
                    "pg sql: forbidden PostgreSQL system catalog or admin function '%.*s'",
                    (int)(toks[i].len < 48u ? toks[i].len : 48u), toks[i].start);
@@ -3512,11 +3653,12 @@ static int pg_emit_typed_select_list(PgSqlEmit *e, const PgTok *toks,
                                      size_t *param_count)
 {
     size_t list_start = 1u;
-    size_t starts[IBMI_STORE_MAX_FIELDS];
-    size_t ends[IBMI_STORE_MAX_FIELDS];
+    size_t *starts = NULL;
+    size_t *ends = NULL;
     size_t nitems = 0u;
     size_t k;
     int d = 0;
+    int ret = 1;
 
     if (cast_fields == NULL || cast_count == 0u || sel_end <= 1u) {
         return 1;
@@ -3528,6 +3670,13 @@ static int pg_emit_typed_select_list(PgSqlEmit *e, const PgTok *toks,
     if (list_start >= sel_end) {
         return 1;
     }
+    starts = (size_t *)malloc(IBMI_STORE_MAX_FIELDS * sizeof(*starts));
+    ends = (size_t *)malloc(IBMI_STORE_MAX_FIELDS * sizeof(*ends));
+    if (starts == NULL || ends == NULL) {
+        free(starts);
+        free(ends);
+        return -1;
+    }
     k = list_start;
     starts[0] = k;
     while (k < sel_end) {
@@ -3535,14 +3684,14 @@ static int pg_emit_typed_select_list(PgSqlEmit *e, const PgTok *toks,
             d++;
         } else if (toks[k].kind == PGT_RPAREN) {
             if (d == 0) {
-                return 1;
+                goto out;
             }
             d--;
         } else if (d == 0 && toks[k].kind == PGT_STAR) {
-            return 1;
+            goto out;
         } else if (d == 0 && toks[k].kind == PGT_COMMA) {
             if (k <= starts[nitems] || nitems + 1u >= IBMI_STORE_MAX_FIELDS) {
-                return 1;
+                goto out;
             }
             ends[nitems++] = k;
             starts[nitems] = k + 1u;
@@ -3550,21 +3699,23 @@ static int pg_emit_typed_select_list(PgSqlEmit *e, const PgTok *toks,
         k++;
     }
     if (d != 0 || sel_end <= starts[nitems]) {
-        return 1;
+        goto out;
     }
     ends[nitems++] = sel_end;
     if (nitems != cast_count) {
-        return 1;
+        goto out;
     }
 
     if (pg_emit_tok_range(e, toks, 0u, list_start, tables, ntables,
                           param_count, 0) != 0) {
-        return -1;
+        ret = -1;
+        goto out;
     }
     for (k = 0u; k < nitems; k++) {
         size_t expr_end = ends[k];
         if (k > 0u && pg_emit_cstr(e, ",", 0, 1, 0) != 0) {
-            return -1;
+            ret = -1;
+            goto out;
         }
         /* Strip trailing AS <alias> if present so alias doesn't land inside CAST(...). */
         if (expr_end >= starts[k] + 2u && pg_tok_ieq(&toks[expr_end - 2u], "AS")) {
@@ -3573,10 +3724,15 @@ static int pg_emit_typed_select_list(PgSqlEmit *e, const PgTok *toks,
         if (pg_emit_typed_expr_for_field(e, cast_fields[k], toks,
                                          starts[k], expr_end,
                                          tables, ntables, param_count, 0) != 0) {
-            return -1;
+            ret = -1;
+            goto out;
         }
     }
-    return 0;
+    ret = 0;
+out:
+    free(starts);
+    free(ends);
+    return ret;
 }
 
 static int pg_translate_select_sql_base(const char *db2_sql,
@@ -4295,13 +4451,19 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
             }
             snprintf(qtbl, sizeof(qtbl), "\"%s\".\"%s\"", norm_schema, norm_table);
             if (sel_idx != SIZE_MAX) {
-                const IbmiStoreField *ins_fields[IBMI_STORE_MAX_FIELDS];
+                const IbmiStoreField **ins_fields = NULL;
+                PgProjCol *proj = NULL;
                 size_t ins_col_count = 0u;
+                size_t nproj = 0u;
                 int have_ins_fields = 0;
                 char *sel_pg = malloc(pg_sql_cap);
                 size_t sel_params = 0u;
                 int src;
-                if (sel_pg == NULL) {
+                ins_fields = (const IbmiStoreField **)calloc(IBMI_STORE_MAX_FIELDS,
+                                                             sizeof(*ins_fields));
+                if (sel_pg == NULL || ins_fields == NULL) {
+                    free(sel_pg);
+                    free(ins_fields);
                     seterr(err, err_size, "pg dml: out of memory translating INSERT SELECT");
                     goto done;
                 }
@@ -4330,10 +4492,16 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                             have_ins_fields = 1;
                         }
                     } else if (pos == sel_idx) {
-                        PgProjCol proj[IBMI_STORE_MAX_FIELDS];
-                        size_t nproj = pg_collect_projected_cols_ex(
-                            target_layout, proj, IBMI_STORE_MAX_FIELDS, 0);
                         size_t k;
+                        proj = (PgProjCol *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*proj));
+                        if (proj == NULL) {
+                            free(sel_pg);
+                            free(ins_fields);
+                            seterr(err, err_size, "pg dml: out of memory translating INSERT SELECT");
+                            goto done;
+                        }
+                        nproj = pg_collect_projected_cols_ex(
+                            target_layout, proj, IBMI_STORE_MAX_FIELDS, 0);
                         for (k = 0u; k < nproj; k++) {
                             ins_fields[k] = &target_layout->fields[proj[k].field_index];
                         }
@@ -4349,28 +4517,82 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                                                    sel_pg, pg_sql_cap, &sel_params,
                                                    0, err, err_size);
                 if (src != 0) {
+                    free(proj);
+                    free(ins_fields);
                     free(sel_pg);
                     rc = src;
                     goto done;
                 }
                 if (pg_emit_cstr(&emit, "INSERT INTO", 1, 1, 1) != 0
-                        || pg_emit_cstr(&emit, qtbl, 1, 1, 1) != 0
-                        || (sel_idx > pos
-                            && pg_emit_tok_range(&emit, toks, pos, sel_idx, NULL, 0u,
-                                                 &param_count, 0) != 0)
-                        || pg_emit_cstr(&emit, sel_pg, 1, 1, 1) != 0) {
+                        || pg_emit_cstr(&emit, qtbl, 1, 1, 1) != 0) {
+                    free(proj);
+                    free(ins_fields);
                     free(sel_pg);
                     seterr(err, err_size, "pg dml: output buffer too small");
                     goto done;
                 }
+                if (sel_idx > pos) {
+                    if (pg_emit_tok_range(&emit, toks, pos, sel_idx, NULL, 0u,
+                                          &param_count, 0) != 0) {
+                        free(proj);
+                        free(ins_fields);
+                        free(sel_pg);
+                        seterr(err, err_size, "pg dml: output buffer too small");
+                        goto done;
+                    }
+                } else if (proj != NULL && nproj > 0u) {
+                    size_t k;
+                    if (pg_emit_cstr(&emit, "(", 1, 0, 0) != 0) {
+                        free(proj);
+                        free(ins_fields);
+                        free(sel_pg);
+                        seterr(err, err_size, "pg dml: output buffer too small");
+                        goto done;
+                    }
+                    for (k = 0u; k < nproj; k++) {
+                        char qcol[IBMI_PG_MAX_IDENT + 4];
+                        snprintf(qcol, sizeof(qcol), "\"%s\"", proj[k].col_name);
+                        if ((k > 0u && pg_emit_cstr(&emit, ",", 0, 1, 0) != 0)
+                                || pg_emit_cstr(&emit, qcol, 0, 0, 1) != 0) {
+                            free(proj);
+                            free(ins_fields);
+                            free(sel_pg);
+                            seterr(err, err_size, "pg dml: output buffer too small");
+                            goto done;
+                        }
+                    }
+                    if (pg_emit_cstr(&emit, ")", 0, 1, 1) != 0) {
+                        free(proj);
+                        free(ins_fields);
+                        free(sel_pg);
+                        seterr(err, err_size, "pg dml: output buffer too small");
+                        goto done;
+                    }
+                }
+                if (pg_emit_cstr(&emit, sel_pg, 1, 1, 1) != 0) {
+                    free(proj);
+                    free(ins_fields);
+                    free(sel_pg);
+                    seterr(err, err_size, "pg dml: output buffer too small");
+                    goto done;
+                }
+                free(proj);
+                free(ins_fields);
                 free(sel_pg);
                 param_count += sel_params;
             } else {
                 int handled_typed = 0;
                 if (target_layout != NULL && pos < ntoks) {
-                    const IbmiStoreField *ins_fields[IBMI_STORE_MAX_FIELDS];
+                    const IbmiStoreField **ins_fields = (const IbmiStoreField **)calloc(
+                        IBMI_STORE_MAX_FIELDS, sizeof(*ins_fields));
+                    PgProjCol *proj = NULL;
                     size_t ins_col_count = 0u;
+                    size_t nproj = 0u;
                     size_t vals_idx = pos;
+                    if (ins_fields == NULL) {
+                        seterr(err, err_size, "pg dml: out of memory translating INSERT VALUES");
+                        goto done;
+                    }
                     if (toks[pos].kind == PGT_LPAREN) {
                         size_t k = pos + 1u;
                         int col_ok = 1;
@@ -4396,10 +4618,15 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                             vals_idx = ntoks;
                         }
                     } else {
-                        PgProjCol proj[IBMI_STORE_MAX_FIELDS];
-                        size_t nproj = pg_collect_projected_cols_ex(
-                            target_layout, proj, IBMI_STORE_MAX_FIELDS, 0);
                         size_t k;
+                        proj = (PgProjCol *)calloc(IBMI_STORE_MAX_FIELDS, sizeof(*proj));
+                        if (proj == NULL) {
+                            free(ins_fields);
+                            seterr(err, err_size, "pg dml: out of memory translating INSERT VALUES");
+                            goto done;
+                        }
+                        nproj = pg_collect_projected_cols_ex(
+                            target_layout, proj, IBMI_STORE_MAX_FIELDS, 0);
                         for (k = 0u; k < nproj; k++) {
                             ins_fields[k] = &target_layout->fields[proj[k].field_index];
                         }
@@ -4410,11 +4637,49 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                             && toks[vals_idx + 1u].kind == PGT_LPAREN) {
                         size_t cur = vals_idx + 1u;
                         if (pg_emit_cstr(&emit, "INSERT INTO", 1, 1, 1) != 0
-                                || pg_emit_cstr(&emit, qtbl, 1, 1, 1) != 0
-                                || (vals_idx > pos
-                                    && pg_emit_tok_range(&emit, toks, pos, vals_idx, NULL, 0u,
-                                                         &param_count, 0) != 0)
-                                || pg_emit_cstr(&emit, "VALUES", 1, 1, 1) != 0) {
+                                || pg_emit_cstr(&emit, qtbl, 1, 1, 1) != 0) {
+                            free(proj);
+                            free(ins_fields);
+                            seterr(err, err_size, "pg dml: output buffer too small");
+                            goto done;
+                        }
+                        if (vals_idx > pos) {
+                            if (pg_emit_tok_range(&emit, toks, pos, vals_idx, NULL, 0u,
+                                                  &param_count, 0) != 0) {
+                                free(proj);
+                                free(ins_fields);
+                                seterr(err, err_size, "pg dml: output buffer too small");
+                                goto done;
+                            }
+                        } else if (proj != NULL && nproj > 0u) {
+                            size_t k;
+                            if (pg_emit_cstr(&emit, "(", 1, 0, 0) != 0) {
+                                free(proj);
+                                free(ins_fields);
+                                seterr(err, err_size, "pg dml: output buffer too small");
+                                goto done;
+                            }
+                            for (k = 0u; k < nproj; k++) {
+                                char qcol[IBMI_PG_MAX_IDENT + 4];
+                                snprintf(qcol, sizeof(qcol), "\"%s\"", proj[k].col_name);
+                                if ((k > 0u && pg_emit_cstr(&emit, ",", 0, 1, 0) != 0)
+                                        || pg_emit_cstr(&emit, qcol, 0, 0, 1) != 0) {
+                                    free(proj);
+                                    free(ins_fields);
+                                    seterr(err, err_size, "pg dml: output buffer too small");
+                                    goto done;
+                                }
+                            }
+                            if (pg_emit_cstr(&emit, ")", 0, 1, 1) != 0) {
+                                free(proj);
+                                free(ins_fields);
+                                seterr(err, err_size, "pg dml: output buffer too small");
+                                goto done;
+                            }
+                        }
+                        if (pg_emit_cstr(&emit, "VALUES", 1, 1, 1) != 0) {
+                            free(proj);
+                            free(ins_fields);
                             seterr(err, err_size, "pg dml: output buffer too small");
                             goto done;
                         }
@@ -4429,10 +4694,14 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                                 if (td > 0) tup_end++;
                             }
                             if (td != 0) {
+                                free(proj);
+                                free(ins_fields);
                                 seterr(err, err_size, "pg dml: unbalanced VALUES tuple");
                                 goto done;
                             }
                             if (pg_emit_cstr(&emit, "(", 1, 0, 0) != 0) {
+                                free(proj);
+                                free(ins_fields);
                                 seterr(err, err_size, "pg dml: output buffer too small");
                                 goto done;
                             }
@@ -4446,6 +4715,8 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                                     eend++;
                                 }
                                 if (vi > 0u && pg_emit_cstr(&emit, ",", 0, 1, 0) != 0) {
+                                    free(proj);
+                                    free(ins_fields);
                                     seterr(err, err_size, "pg dml: output buffer too small");
                                     goto done;
                                 }
@@ -4453,6 +4724,8 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                                         &emit,
                                         (vi < ins_col_count) ? ins_fields[vi] : NULL,
                                         toks, epos, eend, &param_count) != 0) {
+                                    free(proj);
+                                    free(ins_fields);
                                     seterr(err, err_size, "pg dml: output buffer too small");
                                     goto done;
                                 }
@@ -4460,6 +4733,8 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                                 epos = (eend < tup_end) ? (eend + 1u) : tup_end;
                             }
                             if (pg_emit_cstr(&emit, ")", 0, 1, 1) != 0) {
+                                free(proj);
+                                free(ins_fields);
                                 seterr(err, err_size, "pg dml: output buffer too small");
                                 goto done;
                             }
@@ -4467,6 +4742,8 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                             if (cur < ntoks && toks[cur].kind == PGT_COMMA
                                     && cur + 1u < ntoks && toks[cur + 1u].kind == PGT_LPAREN) {
                                 if (pg_emit_cstr(&emit, ",", 0, 1, 0) != 0) {
+                                    free(proj);
+                                    free(ins_fields);
                                     seterr(err, err_size, "pg dml: output buffer too small");
                                     goto done;
                                 }
@@ -4478,11 +4755,15 @@ int ibmi_pg_translate_dml_sql_ex(const char *db2_sql,
                         if (cur < ntoks
                                 && pg_emit_tok_range(&emit, toks, cur, ntoks, NULL, 0u,
                                                      &param_count, 0) != 0) {
+                            free(proj);
+                            free(ins_fields);
                             seterr(err, err_size, "pg dml: output buffer too small");
                             goto done;
                         }
                         handled_typed = 1;
                     }
+                    free(proj);
+                    free(ins_fields);
                 }
                 if (!handled_typed) {
                     if (pg_emit_cstr(&emit, "INSERT INTO", 1, 1, 1) != 0
@@ -5651,6 +5932,47 @@ void ibmi_pg_query_result_free(IbmiPgQueryResult *res)
     memset(res, 0, sizeof(*res));
 }
 
+static int pg_client_sp_begin(IbmiPgClient *client, const char *sp_name)
+{
+    char sql[96];
+    PGresult *sp;
+    int ok = 0;
+    if (client == NULL || !(client->in_tx || client->cursor_tx_depth > 0)) {
+        return 0;
+    }
+    snprintf(sql, sizeof(sql), "SAVEPOINT %s", sp_name);
+    sp = pgc_exec(client, sql);
+    if (sp != NULL) {
+        int st = pgc_result_status(client, sp);
+        ok = (st == IBMI_PG_RES_COMMAND_OK || st == IBMI_PG_RES_TUPLES_OK);
+        pgc_clear(client, sp);
+    }
+    return ok;
+}
+
+static void pg_client_sp_abort(IbmiPgClient *client, const char *sp_name, int active)
+{
+    char sql[128];
+    PGresult *rb;
+    if (!active || client == NULL) return;
+    snprintf(sql, sizeof(sql), "ROLLBACK TO SAVEPOINT %s", sp_name);
+    rb = pgc_exec(client, sql);
+    pgc_clear(client, rb);
+    snprintf(sql, sizeof(sql), "RELEASE SAVEPOINT %s", sp_name);
+    rb = pgc_exec(client, sql);
+    pgc_clear(client, rb);
+}
+
+static void pg_client_sp_release(IbmiPgClient *client, const char *sp_name, int active)
+{
+    char sql[128];
+    PGresult *rel;
+    if (!active || client == NULL) return;
+    snprintf(sql, sizeof(sql), "RELEASE SAVEPOINT %s", sp_name);
+    rel = pgc_exec(client, sql);
+    pgc_clear(client, rel);
+}
+
 int ibmi_pg_query(IbmiPgClient *client, const char *sql,
                   const char *const *params, size_t n_params,
                   IbmiPgQueryResult *out,
@@ -5660,6 +5982,7 @@ int ibmi_pg_query(IbmiPgClient *client, const char *sql,
     int st;
     int nrows, ncols;
     int r, c;
+    int sp_active = 0;
 
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
@@ -5672,9 +5995,11 @@ int ibmi_pg_query(IbmiPgClient *client, const char *sql,
         seterr(err, err_size, "pg: invalid parameter array for ibmi_pg_query");
         return -1;
     }
+    sp_active = pg_client_sp_begin(client, "ibmi_qry_sp");
     res = pgc_exec_params(client, sql, (int)n_params,
                           n_params > 0u ? params : NULL);
     if (res == NULL) {
+        pg_client_sp_abort(client, "ibmi_qry_sp", sp_active);
         seterr(err, err_size, "pg: PQexecParams returned NULL");
         return -1;
     }
@@ -5684,8 +6009,10 @@ int ibmi_pg_query(IbmiPgClient *client, const char *sql,
         seterr(err, err_size, "pg: query failed: %s",
                msg != NULL ? msg : "unknown error");
         pgc_clear(client, res);
+        pg_client_sp_abort(client, "ibmi_qry_sp", sp_active);
         return -1;
     }
+    pg_client_sp_release(client, "ibmi_qry_sp", sp_active);
     if (out == NULL || st != IBMI_PG_RES_TUPLES_OK) {
         pgc_clear(client, res);
         return 0;
@@ -5952,37 +6279,43 @@ int ibmi_pg_cursor_open_ex(IbmiPgClient *client, const char *cursor_name,
              cur->pg_cur_name,
              cur->with_hold ? "WITH HOLD " : "",
              pg_sql);
-    res = pgc_exec_params(client, decl_sql, (int)n_params,
-                          n_params > 0u ? params : NULL);
-    free(decl_sql);
-    if (res == NULL) {
-        if (started_tx) {
-            PGresult *r = pgc_exec(client, "ROLLBACK");
-            pgc_clear(client, r);
+    {
+        int decl_sp = (!started_tx) ? pg_client_sp_begin(client, "ibmi_cur_sp") : 0;
+        res = pgc_exec_params(client, decl_sql, (int)n_params,
+                              n_params > 0u ? params : NULL);
+        free(decl_sql);
+        if (res == NULL) {
+            pg_client_sp_abort(client, "ibmi_cur_sp", decl_sp);
+            if (started_tx) {
+                PGresult *r = pgc_exec(client, "ROLLBACK");
+                pgc_clear(client, r);
+            }
+            if (cur->owns_tx && client->cursor_tx_depth > 0) {
+                client->cursor_tx_depth--;
+            }
+            free(cur);
+            seterr(err, err_size, "pg cursor: DECLARE returned NULL");
+            return -1;
         }
-        if (cur->owns_tx && client->cursor_tx_depth > 0) {
-            client->cursor_tx_depth--;
+        st = pgc_result_status(client, res);
+        if (st != IBMI_PG_RES_COMMAND_OK && st != IBMI_PG_RES_TUPLES_OK) {
+            const char *msg = pgc_result_error_message(client, res);
+            seterr(err, err_size, "pg cursor: DECLARE failed: %s", msg ? msg : "error");
+            pgc_clear(client, res);
+            pg_client_sp_abort(client, "ibmi_cur_sp", decl_sp);
+            if (started_tx) {
+                PGresult *r = pgc_exec(client, "ROLLBACK");
+                pgc_clear(client, r);
+            }
+            if (cur->owns_tx && client->cursor_tx_depth > 0) {
+                client->cursor_tx_depth--;
+            }
+            free(cur);
+            return -1;
         }
-        free(cur);
-        seterr(err, err_size, "pg cursor: DECLARE returned NULL");
-        return -1;
-    }
-    st = pgc_result_status(client, res);
-    if (st != IBMI_PG_RES_COMMAND_OK && st != IBMI_PG_RES_TUPLES_OK) {
-        const char *msg = pgc_result_error_message(client, res);
-        seterr(err, err_size, "pg cursor: DECLARE failed: %s", msg ? msg : "error");
         pgc_clear(client, res);
-        if (started_tx) {
-            PGresult *r = pgc_exec(client, "ROLLBACK");
-            pgc_clear(client, r);
-        }
-        if (cur->owns_tx && client->cursor_tx_depth > 0) {
-            client->cursor_tx_depth--;
-        }
-        free(cur);
-        return -1;
+        pg_client_sp_release(client, "ibmi_cur_sp", decl_sp);
     }
-    pgc_clear(client, res);
     *out = cur;
     return 0;
 }
@@ -6155,6 +6488,12 @@ int ibmi_pg_advisory_lock_rrn(IbmiPgClient *client,
         seterr(err, err_size, "pg: invalid schema or table identifier");
         return -1;
     }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
+        return -1;
+    }
     snprintf(key_str, sizeof(key_str), "%" PRId64,
              pg_advisory_key(norm_schema, norm_table, rrn));
     pvals[0] = key_str;
@@ -6214,6 +6553,12 @@ int ibmi_pg_advisory_xact_lock_rrn(IbmiPgClient *client,
         seterr(err, err_size, "pg: invalid schema or table identifier");
         return -1;
     }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
+        return -1;
+    }
     snprintf(key_str, sizeof(key_str), "%" PRId64,
              pg_advisory_key(norm_schema, norm_table, rrn));
     pvals[0] = key_str;
@@ -6258,6 +6603,12 @@ int ibmi_pg_advisory_unlock_rrn(IbmiPgClient *client,
     if (pg_norm_ident(schema, norm_schema, sizeof(norm_schema)) != 0
             || pg_norm_ident(table, norm_table, sizeof(norm_table)) != 0) {
         seterr(err, err_size, "pg: invalid schema or table identifier");
+        return -1;
+    }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
         return -1;
     }
     snprintf(key_str, sizeof(key_str), "%" PRId64,
@@ -6334,49 +6685,57 @@ int ibmi_pg_ensure_ebcdic37_collation(IbmiPgClient *client,
         seterr(err, err_size, "pg: failed to build ebcdic37 collation DDL");
         return -1;
     }
-    res = pgc_exec(client, ddl);
-    if (res == NULL) {
-        seterr(err, err_size, "pg: CREATE COLLATION returned NULL");
-        return -1;
-    }
-    st = pgc_result_status(client, res);
-    if (st == IBMI_PG_RES_COMMAND_OK || st == IBMI_PG_RES_TUPLES_OK) {
-        pgc_clear(client, res);
-        if (created_out != NULL) {
-            *created_out = 1;
-        }
-        return 0;
-    }
     {
-        const char *state = pgc_result_error_field(client, res, IBMI_PG_DIAG_SQLSTATE);
-        const char *msg = pgc_result_error_message(client, res);
-        if (state != NULL && strcmp(state, "42710") == 0) {
-            /* Duplicate object (created concurrently by another pod). */
+        int coll_sp = pg_client_sp_begin(client, "ibmi_coll_sp");
+        res = pgc_exec(client, ddl);
+        if (res == NULL) {
+            pg_client_sp_abort(client, "ibmi_coll_sp", coll_sp);
+            seterr(err, err_size, "pg: CREATE COLLATION returned NULL");
+            return -1;
+        }
+        st = pgc_result_status(client, res);
+        if (st == IBMI_PG_RES_COMMAND_OK || st == IBMI_PG_RES_TUPLES_OK) {
             pgc_clear(client, res);
+            pg_client_sp_release(client, "ibmi_coll_sp", coll_sp);
             if (created_out != NULL) {
                 *created_out = 1;
             }
             return 0;
         }
-        if ((state != NULL
-                && (strcmp(state, "0A000") == 0
-                    || strcmp(state, "42601") == 0
-                    || strcmp(state, "22023") == 0))
-                || (msg != NULL
-                    && (strstr(msg, "ICU") != NULL
-                        || strstr(msg, "icu") != NULL
-                        || strstr(msg, "rules") != NULL))) {
-            /* Graceful fallback when PG lacks ICU or ICU rules support. */
-            pgc_clear(client, res);
-            if (created_out != NULL) {
-                *created_out = 0;
+        {
+            const char *state = pgc_result_error_field(client, res, IBMI_PG_DIAG_SQLSTATE);
+            const char *msg = pgc_result_error_message(client, res);
+            if (state != NULL && strcmp(state, "42710") == 0) {
+                /* Duplicate object (created concurrently by another pod). */
+                pgc_clear(client, res);
+                pg_client_sp_abort(client, "ibmi_coll_sp", coll_sp);
+                if (created_out != NULL) {
+                    *created_out = 1;
+                }
+                return 0;
             }
-            return 0;
+            if ((state != NULL
+                    && (strcmp(state, "0A000") == 0
+                        || strcmp(state, "42601") == 0
+                        || strcmp(state, "22023") == 0))
+                    || (msg != NULL
+                        && (strstr(msg, "ICU") != NULL
+                            || strstr(msg, "icu") != NULL
+                            || strstr(msg, "rules") != NULL))) {
+                /* Graceful fallback when PG lacks ICU or ICU rules support. */
+                pgc_clear(client, res);
+                pg_client_sp_abort(client, "ibmi_coll_sp", coll_sp);
+                if (created_out != NULL) {
+                    *created_out = 0;
+                }
+                return 0;
+            }
+            seterr(err, err_size, "pg: CREATE COLLATION failed: %s",
+                   msg != NULL ? msg : "unknown error");
+            pgc_clear(client, res);
+            pg_client_sp_abort(client, "ibmi_coll_sp", coll_sp);
+            return -1;
         }
-        seterr(err, err_size, "pg: CREATE COLLATION failed: %s",
-               msg != NULL ? msg : "unknown error");
-        pgc_clear(client, res);
-        return -1;
     }
 }
 
@@ -6505,6 +6864,12 @@ int ibmi_pg_create_table(IbmiPgClient *client, const char *schema,
         seterr(err, err_size, "pg: invalid schema or table identifier");
         return -1;
     }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
+        return -1;
+    }
     if (!client->is_mock) {
         (void)ibmi_pg_ensure_ebcdic37_collation(client, norm_schema,
                                                 &use_ebcdic37, NULL, 0);
@@ -6600,6 +6965,12 @@ int ibmi_pg_drop_table(IbmiPgClient *client, const char *schema,
     if (pg_norm_ident(schema, norm_schema, sizeof(norm_schema)) != 0
             || pg_norm_ident(table, norm_table, sizeof(norm_table)) != 0) {
         seterr(err, err_size, "pg: invalid schema or table identifier");
+        return -1;
+    }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
         return -1;
     }
     snprintf(sql, sizeof(sql), "DROP TABLE %s\"%s\".\"%s\"",
@@ -6929,6 +7300,12 @@ int ibmi_pg_import_store(IbmiPgClient *client, const char *schema,
     if (pg_norm_ident(schema, norm_schema, sizeof(norm_schema)) != 0
             || pg_norm_ident(table, norm_table, sizeof(norm_table)) != 0) {
         seterr(err, err_size, "pg: invalid schema or table identifier");
+        return -1;
+    }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
         return -1;
     }
     if (l->logical && l->physical_file[0] != '\0') {
@@ -9057,6 +9434,12 @@ int ibmi_pg_load_meta(IbmiPgClient *client, const char *schema,
     if (pg_norm_ident(schema, norm_schema, sizeof(norm_schema)) != 0
             || pg_norm_ident(table, norm_table, sizeof(norm_table)) != 0) {
         seterr(err, err_size, "pg: invalid schema or table identifier");
+        return -1;
+    }
+    if (pg_is_forbidden_schema_or_table(norm_schema)
+            || pg_is_forbidden_schema_or_table(norm_table)) {
+        seterr(err, err_size, "pg: forbidden system or internal target '%s.%s'",
+               norm_schema, norm_table);
         return -1;
     }
     if (pg_meta_cache_get(client, norm_schema, norm_table, out)) {

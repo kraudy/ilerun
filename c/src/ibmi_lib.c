@@ -635,14 +635,22 @@ static DirResolveFn find_dir_resolve_fn(IbmiResolveKind kind)
     return NULL;
 }
 
+static int is_safe_obj_name(const char *name);
+
 static int entry_matches_pass(const IbmiLibEntry *entry, const char *lib_hint,
                               int pass)
 {
     int have_hint = lib_hint != NULL && lib_hint[0] != '\0'
                  && !eq_ci(lib_hint, "*LIBL") && !eq_ci(lib_hint, "*CURLIB");
-    int name_match = have_hint && entry->name[0] != '\0'
-                  && eq_ci(entry->name, lib_hint);
-    return pass == 0 ? name_match : !name_match;
+    if (!have_hint) {
+        return pass == 1;
+    }
+    if (pass == 0) {
+        return entry->name[0] != '\0' && eq_ci(entry->name, lib_hint);
+    }
+    /* Explicit LIB/OBJ must never fall back to a different named library;
+     * allow only unnamed directory/SAVF entries for legacy CLI --lib PATH. */
+    return entry->name[0] == '\0';
 }
 
 void ibmi_libl_init(IbmiLibList *libl)
@@ -759,8 +767,9 @@ int ibmi_libl_load_object(IbmiLibList *libl, const char *lib_hint,
     }
     *data_out = NULL;
     *size_out = 0;
-    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0) {
-        seterr(err, err_size, "lib: object name '%s' is too long", obj_name);
+    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0
+            || !is_safe_obj_name(upper_obj)) {
+        seterr(err, err_size, "lib: invalid object name '%s'", obj_name);
         return -1;
     }
     for (pass = 0; pass < 2; pass++) {
@@ -816,8 +825,9 @@ int ibmi_libl_resolve_path(const IbmiLibList *libl, const char *lib_hint,
     if (lib_out != NULL && lib_out_size > 0) {
         lib_out[0] = '\0';
     }
-    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0) {
-        seterr(err, err_size, "lib: file name '%s' is too long", obj_name);
+    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0
+            || !is_safe_obj_name(upper_obj)) {
+        seterr(err, err_size, "lib: invalid file name '%s'", obj_name);
         return -1;
     }
     for (pass = 0; pass < 2; pass++) {
@@ -891,8 +901,9 @@ int ibmi_libl_load_dtaara(IbmiLibList *libl, const char *lib_hint,
     *is_native_out = 0;
     if (lib_out != NULL && lib_out_size > 0) lib_out[0] = '\0';
     if (path_out != NULL && path_out_size > 0) path_out[0] = '\0';
-    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0) {
-        seterr(err, err_size, "lib: data area name '%s' is too long", obj_name);
+    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0
+            || !is_safe_obj_name(upper_obj)) {
+        seterr(err, err_size, "lib: invalid data area name '%s'", obj_name);
         return -1;
     }
     for (pass = 0; pass < 2; pass++) {
@@ -1154,8 +1165,9 @@ int ibmi_libl_load_db_file(IbmiLibList *libl, const char *lib_hint,
     *is_native_out = 0;
     if (lib_out != NULL && lib_out_size > 0) lib_out[0] = '\0';
     if (path_out != NULL && path_out_size > 0) path_out[0] = '\0';
-    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0) {
-        seterr(err, err_size, "lib: file name '%s' is too long", obj_name);
+    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0
+            || !is_safe_obj_name(upper_obj)) {
+        seterr(err, err_size, "lib: invalid file name '%s'", obj_name);
         return -1;
     }
     for (pass = 0; pass < 2; pass++) {
@@ -1268,8 +1280,9 @@ int ibmi_libl_acquire_db_file(IbmiLibList *libl, const char *lib_hint,
         seterr(err, err_size, "lib: invalid *FILE acquire arguments");
         return -1;
     }
-    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0) {
-        seterr(err, err_size, "lib: file name '%s' is too long", obj_name);
+    if (upper_copy(obj_name, upper_obj, sizeof(upper_obj)) != 0
+            || !is_safe_obj_name(upper_obj)) {
+        seterr(err, err_size, "lib: invalid file name '%s'", obj_name);
         return -1;
     }
     for (i = 0; i < libl->shared_store_count; i++) {
@@ -2069,6 +2082,13 @@ static int restore_one_lf(const IbmiSavf *savf, const SavfDbEntry *ent,
         ibmi_savf_db_file_free(db);
         free(db);
         return 0;
+    }
+    if (!is_safe_obj_name(db->layout.physical_file)) {
+        ibmi_savf_db_file_free(db);
+        free(db);
+        seterr(err, err_size, "lib: unsafe physical file name in LF %s",
+               ent->name);
+        return -1;
     }
     if (snprintf(pf_manifest, sizeof(pf_manifest), "%s/%s/manifest.json",
                  dest_dir, db->layout.physical_file) >= (int)sizeof(pf_manifest)) {

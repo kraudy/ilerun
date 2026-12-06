@@ -18,7 +18,8 @@ COPY c/src ./src
 
 RUN make -j"$(nproc)" \
         CC=gcc \
-        CFLAGS="-O2 -std=c11 -Wall -Wextra -Werror" \
+        CFLAGS="-O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fPIC -std=c11 -Wall -Wextra -Werror" \
+        LDFLAGS="-pie -Wl,-z,relro,-z,now" \
         build/libibmi.a build/ibmilib build/ibmitermd build/ibmic build/ppcrun \
     && strip --strip-unneeded build/ibmilib build/ibmitermd build/ibmic build/ppcrun
 

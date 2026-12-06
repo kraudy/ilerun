@@ -182,12 +182,90 @@ typedef struct {
     const IbmiIrModule *m;
     const IbmiIrProc *proc; /* current proc (NULL or main_proc -> global scope) */
     EmitBuf *out;
+    EmitBuf *proc_decls;    /* stack-local call spill / temp declarations for current function */
     unsigned tmp_seq;
     int monitor_depth;
+    int loop_mon_depth;
     unsigned monitor_id;
     int in_main_subr;
     unsigned inline_subr_id;
 } EmitCtx;
+
+static int em_is_str_or_ds(const IbmiIrType *t);
+
+static uint32_t em_ret_buf_need(const EmitCtx *ec, const IbmiIrProc *callee_proc,
+                                const IbmiIrType *ret_ty)
+{
+    if (ret_ty == NULL) return 1024u;
+    if (ret_ty->kind == IBMI_IR_TY_DS) {
+        const IbmiIrDs *ds = NULL;
+        if (callee_proc != NULL) ds = ibmi_ir_find_ds(ec->m, callee_proc, ret_ty->ds_name);
+        if (ds == NULL) ds = ibmi_ir_find_ds(ec->m, ec->proc, ret_ty->ds_name);
+        if (ds == NULL) ds = ibmi_ir_find_ds(ec->m, NULL, ret_ty->ds_name);
+        if (ds != NULL && ds->byte_size > 0u) return ds->byte_size + 1u;
+        return ret_ty->length > 0u ? ret_ty->length + 1u : 1024u;
+    }
+    if (ibmi_ir_type_is_string(ret_ty) && ret_ty->length > 0u) {
+        return ret_ty->length + 1u;
+    }
+    return 1024u;
+}
+
+static void em_emit_err_check(EmitCtx *ec, EmitBuf *o, int depth, int is_err_ext)
+{
+    em_indent(o, depth);
+    eb_append(o, "if (ctx->job != NULL && ctx->job->last_unhandled_err != 0) { "
+                 "ctx->last_error = 1; ctx->last_status = ctx->job->last_unhandled_err; "
+                 "ctx->err_raised = 1; ctx->job->last_unhandled_err = 0; }\n");
+    if (is_err_ext) {
+        em_indent(o, depth);
+        eb_append(o, "ctx->err_raised = 0;\n");
+        return;
+    }
+    em_indent(o, depth);
+    if (ec->monitor_depth > 0) {
+        eb_printf(o, "if (ctx->err_raised) { goto rpg_mon_%u; }\n",
+                  ec->monitor_id);
+    } else if (ec->in_main_subr) {
+        eb_append(o, "if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; return; }\n");
+    } else if (ec->proc == NULL || ec->proc->is_main) {
+        eb_append(o, "if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; goto rpg_exit; }\n");
+    } else if (ec->proc->ret_type.kind == IBMI_IR_TY_VOID) {
+        eb_append(o, "if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; return; }\n");
+    } else if (em_is_str_or_ds(&ec->proc->ret_type)) {
+        eb_append(o, "if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; rpg_str_assign(ret_buf, ret_cap, \"\"); return ret_buf; }\n");
+    } else {
+        eb_append(o, "if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; return 0LL; }\n");
+    }
+}
+
+static int em_ds_field_overlaps_prior(const IbmiIrDs *ds, size_t fi)
+{
+    size_t pj;
+    uint32_t f_start, f_len, f_end;
+    if (ds == NULL || fi >= ds->n_fields) return 0;
+    if (ds->fields[fi].overlay_target[0] != '\0') return 1;
+    f_start = ds->fields[fi].byte_offset;
+    f_len = ds->fields[fi].byte_len > 0u ? ds->fields[fi].byte_len : 1u;
+    if (ds->fields[fi].dim > 1u) {
+        uint32_t stride = ds->fields[fi].array_stride > 0u ? ds->fields[fi].array_stride : f_len;
+        f_len = stride * ds->fields[fi].dim;
+    }
+    f_end = f_start + f_len;
+    for (pj = 0u; pj < fi; pj++) {
+        uint32_t p_start, p_len, p_end;
+        if (ds->fields[pj].overlay_target[0] != '\0') continue;
+        p_start = ds->fields[pj].byte_offset;
+        p_len = ds->fields[pj].byte_len > 0u ? ds->fields[pj].byte_len : 1u;
+        if (ds->fields[pj].dim > 1u) {
+            uint32_t stride = ds->fields[pj].array_stride > 0u ? ds->fields[pj].array_stride : p_len;
+            p_len = stride * ds->fields[pj].dim;
+        }
+        p_end = p_start + p_len;
+        if (f_start < p_end && p_start < f_end) return 1;
+    }
+    return 0;
+}
 
 /* =========================================================================
  * Section 2: Variable & Expression Code Generation
@@ -554,13 +632,13 @@ static void em_emit_byte_ds_set_val(const char *raw_expr, uint32_t raw_len,
         break;
     case IBMI_IR_TY_PACKED:
         eb_printf(o, "ibmi_rt_ds_set_packed128(%s, %uu, %s, %uu, %uu, "
-                     "rpg_check_digits((%s), %uu, &ctx->last_error, &ctx->last_status), %uu);\n",
+                     "rpg_check_digits_ctx(ctx, (%s), %uu), %uu);\n",
                   raw_expr, raw_len, off_expr,
                   f->type.digits, f->type.scale, val_expr, f->type.digits, f->type.scale);
         break;
     case IBMI_IR_TY_ZONED:
         eb_printf(o, "ibmi_rt_ds_set_zoned128(%s, %uu, %s, %uu, %uu, "
-                     "rpg_check_digits((%s), %uu, &ctx->last_error, &ctx->last_status), %uu);\n",
+                     "rpg_check_digits_ctx(ctx, (%s), %uu), %uu);\n",
                   raw_expr, raw_len, off_expr,
                   f->type.digits, f->type.scale, val_expr, f->type.digits, f->type.scale);
         break;
@@ -592,7 +670,7 @@ static void em_emit_str_rhs(EmitCtx *ec, const IbmiIrType *lhs_ty,
             const char *ff = (digs <= 6u) ? "\"*YMD0\"" : "\"*ISO0\"";
             eb_append(o, "rpg_date_cvt(&ctx->sb, rpg_fmt_zdigits(&ctx->sb, ");
             em_emit_expr(ec, rhs, o);
-            eb_printf(o, ", %uu), %s, \"*ISO\", &ctx->last_error, &ctx->last_status)", digs <= 6u ? 6u : 8u, ff);
+            eb_printf(o, ", %uu), %s, \"*ISO\", &ctx->last_error, &ctx->last_status, &ctx->err_raised)", digs <= 6u ? 6u : 8u, ff);
         } else {
             eb_append(o, "rpg_fmt_zdigits(&ctx->sb, ");
             em_emit_expr(ec, rhs, o);
@@ -629,9 +707,18 @@ static void em_emit_byte_ds_write(EmitCtx *ec, const EmByteDsRef *ref,
                       raw_b.data, raw_len, rraw_b.data, rref.ds->byte_size);
             eb_free(&rraw_b);
         } else if (rhs->type.kind == IBMI_IR_TY_DS) {
+            uint32_t src_len = raw_len;
+            if (rhs->type.ds_name[0] != '\0') {
+                const IbmiIrDs *rds = ibmi_ir_find_ds(ec->m, ec->proc, rhs->type.ds_name);
+                if (rds == NULL) rds = ibmi_ir_find_ds(ec->m, NULL, rhs->type.ds_name);
+                if (rds != NULL && rds->byte_size > 0u) src_len = rds->byte_size;
+            } else if (rhs->type.length > 0u) {
+                src_len = rhs->type.length;
+            }
+            if (src_len > raw_len) src_len = raw_len;
             eb_printf(o, "ibmi_rt_ds_copy_raw(%s, %uu, (const uint8_t *)(", raw_b.data, raw_len);
             em_emit_expr(ec, rhs, o);
-            eb_printf(o, "), %uu);\n", raw_len);
+            eb_printf(o, "), %uu);\n", src_len);
         } else if (ibmi_ir_type_is_numeric(&rhs->type)) {
             eb_printf(o, "ibmi_rt_ds_from_str(%s, %uu, rpg_fmt_zdigits(&ctx->sb, ", raw_b.data, raw_len);
             em_emit_expr(ec, rhs, o);
@@ -680,35 +767,80 @@ static void em_emit_byte_ds_write(EmitCtx *ec, const EmByteDsRef *ref,
             eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", cnt);
             em_indent(o, depth + 1);
             if (ibmi_ir_type_is_string(&ref->field->type)) {
-                char rv_expr[512];
-                snprintf(rv_expr, sizeof(rv_expr),
-                         "rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu)",
-                         rraw_b.data, rref.ds->byte_size, relem_off,
-                         rref.field->byte_len > 0u ? rref.field->byte_len : 1u);
-                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, rv_expr, o);
-            } else {
-                char rv_expr[512];
-                if (rref.field->type.kind == IBMI_IR_TY_PACKED) {
+                char rv_expr[768];
+                if (op == IBMI_IR_ASSIGN_ADD) {
                     snprintf(rv_expr, sizeof(rv_expr),
-                             "rpg_rescale(ibmi_rt_ds_get_packed128(%s, %uu, %s, %uu, %uu, %uu), %uu, %uu, %d)",
+                             "rpg_str_cat(&ctx->sb, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu), "
+                             "rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu))",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->byte_len > 0u ? ref->field->byte_len : 1u,
                              rraw_b.data, rref.ds->byte_size, relem_off,
-                             rref.field->type.digits, rref.field->type.scale, rref.field->type.scale,
-                             rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
-                } else if (rref.field->type.kind == IBMI_IR_TY_ZONED) {
-                    snprintf(rv_expr, sizeof(rv_expr),
-                             "rpg_rescale(ibmi_rt_ds_get_zoned128(%s, %uu, %s, %uu, %uu, %uu), %uu, %uu, %d)",
-                             rraw_b.data, rref.ds->byte_size, relem_off,
-                             rref.field->type.digits, rref.field->type.scale, rref.field->type.scale,
-                             rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                             rref.field->byte_len > 0u ? rref.field->byte_len : 1u);
                 } else {
                     snprintf(rv_expr, sizeof(rv_expr),
-                             "rpg_rescale((ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, %s, %uu, %d), 0u, %uu, %d)",
+                             "rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu)",
                              rraw_b.data, rref.ds->byte_size, relem_off,
-                             rref.field->byte_len > 0u ? rref.field->byte_len : 4u,
-                             rref.field->type.is_unsigned ? 1 : 0,
-                             ref->field->type.scale, half_adjust ? 1 : 0);
+                             rref.field->byte_len > 0u ? rref.field->byte_len : 1u);
                 }
                 em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, rv_expr, o);
+            } else {
+                char rv_expr[512], cur_expr[512], comb_expr[1280];
+                if (rref.field->type.kind == IBMI_IR_TY_PACKED) {
+                    snprintf(rv_expr, sizeof(rv_expr),
+                             "ibmi_rt_ds_get_packed128(%s, %uu, %s, %uu, %uu, %uu)",
+                             rraw_b.data, rref.ds->byte_size, relem_off,
+                             rref.field->type.digits, rref.field->type.scale, rref.field->type.scale);
+                } else if (rref.field->type.kind == IBMI_IR_TY_ZONED) {
+                    snprintf(rv_expr, sizeof(rv_expr),
+                             "ibmi_rt_ds_get_zoned128(%s, %uu, %s, %uu, %uu, %uu)",
+                             rraw_b.data, rref.ds->byte_size, relem_off,
+                             rref.field->type.digits, rref.field->type.scale, rref.field->type.scale);
+                } else {
+                    snprintf(rv_expr, sizeof(rv_expr),
+                             "(ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, %s, %uu, %d)",
+                             rraw_b.data, rref.ds->byte_size, relem_off,
+                             rref.field->byte_len > 0u ? rref.field->byte_len : 4u,
+                             rref.field->type.is_unsigned ? 1 : 0);
+                }
+                if (op == IBMI_IR_ASSIGN_EQ) {
+                    snprintf(comb_expr, sizeof(comb_expr), "rpg_rescale(%s, %uu, %uu, %d)",
+                             rv_expr, rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                } else {
+                    if (ref->field->type.kind == IBMI_IR_TY_PACKED) {
+                        snprintf(cur_expr, sizeof(cur_expr),
+                                 "ibmi_rt_ds_get_packed128(%s, %uu, %s, %uu, %uu, %uu)",
+                                 raw_b.data, raw_len, elem_off,
+                                 ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                    } else if (ref->field->type.kind == IBMI_IR_TY_ZONED) {
+                        snprintf(cur_expr, sizeof(cur_expr),
+                                 "ibmi_rt_ds_get_zoned128(%s, %uu, %s, %uu, %uu, %uu)",
+                                 raw_b.data, raw_len, elem_off,
+                                 ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                    } else {
+                        snprintf(cur_expr, sizeof(cur_expr),
+                                 "(ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, %s, %uu, %d)",
+                                 raw_b.data, raw_len, elem_off,
+                                 ref->field->byte_len > 0u ? ref->field->byte_len : 4u,
+                                 ref->field->type.is_unsigned ? 1 : 0);
+                    }
+                    if (op == IBMI_IR_ASSIGN_ADD || op == IBMI_IR_ASSIGN_SUB) {
+                        snprintf(comb_expr, sizeof(comb_expr),
+                                 "rpg_safe_%s(ctx, %s, rpg_rescale(%s, %uu, %uu, %d))",
+                                 op == IBMI_IR_ASSIGN_ADD ? "add" : "sub", cur_expr, rv_expr,
+                                 rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                    } else if (op == IBMI_IR_ASSIGN_MUL) {
+                        snprintf(comb_expr, sizeof(comb_expr),
+                                 "rpg_safe_mul_round(ctx, %s, %uu, %s, %uu, %uu, %d)",
+                                 cur_expr, ref->field->type.scale, rv_expr,
+                                 rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                    } else {
+                        snprintf(comb_expr, sizeof(comb_expr),
+                                 "rpg_safe_div(ctx, %s, %uu, %s, %uu, %uu, %d)",
+                                 cur_expr, ref->field->type.scale, rv_expr,
+                                 rref.field->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                    }
+                }
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, comb_expr, o);
             }
             em_indent(o, depth);
             eb_append(o, "}\n");
@@ -729,21 +861,75 @@ static void em_emit_byte_ds_write(EmitCtx *ec, const EmByteDsRef *ref,
             eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", cnt);
             em_indent(o, depth + 1);
             if (ibmi_ir_type_is_string(&ref->field->type)) {
-                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, rel_expr, o);
-            } else {
+                if (op == IBMI_IR_ASSIGN_ADD) {
+                    char cat_e[640];
+                    snprintf(cat_e, sizeof(cat_e),
+                             "rpg_str_cat(&ctx->sb, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu), %s)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->byte_len > 0u ? ref->field->byte_len : 1u, rel_expr);
+                    em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, cat_e, o);
+                } else {
+                    em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, rel_expr, o);
+                }
+            } else if (op == IBMI_IR_ASSIGN_EQ) {
                 char scaled[320];
                 snprintf(scaled, sizeof(scaled), "rpg_rescale(%s, %uu, %uu, %d)",
                          rel_expr, rv->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
                 em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, scaled, o);
+            } else {
+                char cur_expr[512], comb_expr[1024];
+                if (ref->field->type.kind == IBMI_IR_TY_PACKED) {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "ibmi_rt_ds_get_packed128(%s, %uu, %s, %uu, %uu, %uu)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                } else if (ref->field->type.kind == IBMI_IR_TY_ZONED) {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "ibmi_rt_ds_get_zoned128(%s, %uu, %s, %uu, %uu, %uu)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                } else {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "(ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, %s, %uu, %d)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->byte_len > 0u ? ref->field->byte_len : 4u,
+                             ref->field->type.is_unsigned ? 1 : 0);
+                }
+                if (op == IBMI_IR_ASSIGN_ADD || op == IBMI_IR_ASSIGN_SUB) {
+                    snprintf(comb_expr, sizeof(comb_expr),
+                             "rpg_safe_%s(ctx, %s, rpg_rescale(%s, %uu, %uu, %d))",
+                             op == IBMI_IR_ASSIGN_ADD ? "add" : "sub", cur_expr, rel_expr,
+                             rv->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                } else if (op == IBMI_IR_ASSIGN_MUL) {
+                    snprintf(comb_expr, sizeof(comb_expr),
+                             "rpg_safe_mul_round(ctx, %s, %uu, %s, %uu, %uu, %d)",
+                             cur_expr, ref->field->type.scale, rel_expr,
+                             rv->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                } else {
+                    snprintf(comb_expr, sizeof(comb_expr),
+                             "rpg_safe_div(ctx, %s, %uu, %s, %uu, %uu, %d)",
+                             cur_expr, ref->field->type.scale, rel_expr,
+                             rv->type.scale, ref->field->type.scale, half_adjust ? 1 : 0);
+                }
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, comb_expr, o);
             }
             em_indent(o, depth);
             eb_append(o, "}\n");
         } else if (ibmi_ir_type_is_string(&ref->field->type)) {
-            eb_append(o, "{ const char *arhs_ = ");
+            eb_append(o, "{ char arhs_buf_[2048]; rpg_str_assign(arhs_buf_, sizeof(arhs_buf_), ");
             em_emit_str_rhs(ec, &ref->field->type, rhs, o);
-            eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", dim);
+            eb_printf(o, "); for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", dim);
             em_indent(o, depth + 1);
-            em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, "arhs_", o);
+            if (op == IBMI_IR_ASSIGN_ADD) {
+                char cat_e[640];
+                snprintf(cat_e, sizeof(cat_e),
+                         "rpg_str_cat(&ctx->sb, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, %s, %uu), arhs_buf_)",
+                         raw_b.data, raw_len, elem_off,
+                         ref->field->byte_len > 0u ? ref->field->byte_len : 1u);
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, cat_e, o);
+            } else {
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, "arhs_buf_", o);
+            }
             em_indent(o, depth);
             eb_append(o, "} }\n");
         } else if (ref->field->type.kind == IBMI_IR_TY_IND) {
@@ -755,13 +941,51 @@ static void em_emit_byte_ds_write(EmitCtx *ec, const EmByteDsRef *ref,
             em_indent(o, depth);
             eb_append(o, "} }\n");
         } else {
-            eb_append(o, "{ ibmi_i128_t arhs_ = ");
-            em_emit_rescaled(ec, rhs, ref->field->type.scale, half_adjust ? 1 : 0, o);
-            eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", dim);
-            em_indent(o, depth + 1);
-            em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, "arhs_", o);
-            em_indent(o, depth);
-            eb_append(o, "} }\n");
+            if (op == IBMI_IR_ASSIGN_EQ) {
+                eb_append(o, "{ ibmi_i128_t arhs_ = ");
+                em_emit_rescaled(ec, rhs, ref->field->type.scale, half_adjust ? 1 : 0, o);
+                eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", dim);
+                em_indent(o, depth + 1);
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, "arhs_", o);
+                em_indent(o, depth);
+                eb_append(o, "} }\n");
+            } else {
+                char cur_expr[512], comb_expr[800];
+                if (ref->field->type.kind == IBMI_IR_TY_PACKED) {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "ibmi_rt_ds_get_packed128(%s, %uu, %s, %uu, %uu, %uu)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                } else if (ref->field->type.kind == IBMI_IR_TY_ZONED) {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "ibmi_rt_ds_get_zoned128(%s, %uu, %s, %uu, %uu, %uu)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->type.digits, ref->field->type.scale, ref->field->type.scale);
+                } else {
+                    snprintf(cur_expr, sizeof(cur_expr),
+                             "(ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, %s, %uu, %d)",
+                             raw_b.data, raw_len, elem_off,
+                             ref->field->byte_len > 0u ? ref->field->byte_len : 4u,
+                             ref->field->type.is_unsigned ? 1 : 0);
+                }
+                eb_append(o, "{ ibmi_i128_t arhs_ = ");
+                if (op == IBMI_IR_ASSIGN_ADD || op == IBMI_IR_ASSIGN_SUB) {
+                    em_emit_rescaled(ec, rhs, ref->field->type.scale, half_adjust ? 1 : 0, o);
+                    snprintf(comb_expr, sizeof(comb_expr), "rpg_safe_%s(ctx, %s, arhs_)",
+                             op == IBMI_IR_ASSIGN_ADD ? "add" : "sub", cur_expr);
+                } else {
+                    em_emit_expr(ec, rhs, o);
+                    snprintf(comb_expr, sizeof(comb_expr), "%s(ctx, %s, %uu, arhs_, %uu, %uu, %d)",
+                             op == IBMI_IR_ASSIGN_MUL ? "rpg_safe_mul_round" : "rpg_safe_div",
+                             cur_expr, ref->field->type.scale, rhs->type.scale,
+                             ref->field->type.scale, half_adjust ? 1 : 0);
+                }
+                eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", dim);
+                em_indent(o, depth + 1);
+                em_emit_byte_ds_set_val(raw_b.data, raw_len, elem_off, ref->field, comb_expr, o);
+                em_indent(o, depth);
+                eb_append(o, "} }\n");
+            }
         }
         eb_free(&val_b);
         eb_free(&off_b);
@@ -1102,12 +1326,26 @@ static void em_emit_lvalue(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b,
         /* Plain variable (local param, local var, or global var) */
         if (lv != NULL) {
             if (lv->is_param && !lv->is_const && !lv->is_value && !em_is_str_or_ds(&lv->type)) {
-                if (e->u.var.index != NULL) {
+                if (e->u.var.index != NULL || lv->dim > 0u) {
                     eb_printf(b, "p_%s", cname);
                 } else {
                     eb_printf(b, "(*p_%s)", cname);
                 }
             } else if (lv->is_param) {
+                if (lv->is_value && lv->dim > 0u) {
+                    eb_printf(b, "lv_%s", cname);
+                    if (e->u.var.index != NULL) {
+                        eb_append(b, "[rpg_arr_idx(");
+                        em_emit_expr(ec, e->u.var.index, b);
+                        eb_printf(b, ", %uu)]", lv->dim);
+                    }
+                    *is_str_out = ibmi_ir_type_is_string(&e->type);
+                    if (cap_out != NULL && *is_str_out) {
+                        unsigned cap = lv->type.length > 0u ? lv->type.length + 1u : 256u;
+                        *cap_out = (e->u.var.index != NULL) ? cap : (size_t)lv->dim * cap;
+                    }
+                    return;
+                }
                 if (lv->dim > 0u && ibmi_ir_type_is_string(&lv->type) && e->u.var.index != NULL) {
                     unsigned stride = lv->type.length > 0u ? lv->type.length + 1u : 256u;
                     eb_printf(b, "(p_%s + rpg_arr_idx(", cname);
@@ -1292,7 +1530,7 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
                 em_emit_expr(ec, a[0], b);
                 eb_append(b, ", \"*ISO\", ");
                 eb_append_cstr(b, e->u.bif.special_arg);
-                eb_append(b, ", NULL, NULL)");
+                eb_append(b, ", NULL, NULL, NULL)");
             } else if (em_is_str_or_ds(&a[0]->type)) {
                 em_emit_expr(ec, a[0], b);
             } else if (a[0]->type.kind == IBMI_IR_TY_IND) {
@@ -1592,7 +1830,7 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
             }
             eb_append(b, ", ");
             eb_append_cstr(b, use_fmt);
-            eb_append(b, ", \"*ISO\", &ctx->last_error, &ctx->last_status)");
+            eb_append(b, ", \"*ISO\", &ctx->last_error, &ctx->last_status, &ctx->err_raised)");
         }
         return;
     case IBMI_IR_BIF_TIME:
@@ -1718,8 +1956,13 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
             const IbmiIrDsField *dsf = NULL;
             const IbmiIrType *elem_ty = &a[1]->type;
             uint32_t dim = 1u;
+            int cmp_mode = 0; /* 0=EQ, 1=LT, 2=LE, 3=GT, 4=GE */
             int is_s = 0, is_ic = 0;
             EmitBuf alv;
+            if (em_eq_ci(e->u.bif.name, "LOOKUPLT") || em_eq_ci(e->u.bif.name, "%LOOKUPLT")) cmp_mode = 1;
+            else if (em_eq_ci(e->u.bif.name, "LOOKUPLE") || em_eq_ci(e->u.bif.name, "%LOOKUPLE")) cmp_mode = 2;
+            else if (em_eq_ci(e->u.bif.name, "LOOKUPGT") || em_eq_ci(e->u.bif.name, "%LOOKUPGT")) cmp_mode = 3;
+            else if (em_eq_ci(e->u.bif.name, "LOOKUPGE") || em_eq_ci(e->u.bif.name, "%LOOKUPGE")) cmp_mode = 4;
             if (a[1]->u.var.field[0] != '\0' && ds != NULL) {
                 size_t fi;
                 for (fi = 0u; fi < ds->n_fields; fi++) {
@@ -1739,18 +1982,40 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
             if (ds != NULL && ds->is_byte_backed && dsf != NULL) {
                 EmByteDsRef bref;
                 if (em_resolve_byte_ds(ec, a[1], &bref)) {
-                    unsigned elem_len = elem_ty->length > 0u ? elem_ty->length : 1u;
-                    eb_append(b, "rpg_lookup_raw_str(");
-                    em_emit_expr(ec, a[0], b);
-                    eb_append(b, ", (const char *)(");
-                    em_emit_ds_raw_ptr(ec, &bref, b);
-                    eb_printf(b, " + %uu), %uu, %uu, ", dsf->byte_offset, elem_len, dim);
+                    uint32_t elem_len = dsf->byte_len > 0u ? dsf->byte_len
+                                      : (elem_ty->length > 0u ? elem_ty->length : 1u);
+                    uint32_t stride = dsf->array_stride > 0u ? dsf->array_stride : elem_len;
+                    EmitBuf raw_b, off_b;
+                    eb_init(&raw_b);
+                    eb_init(&off_b);
+                    em_emit_ds_raw_ptr(ec, &bref, &raw_b);
+                    em_emit_ds_field_off(ec, &bref, &off_b);
+                    if (ibmi_ir_type_is_string(elem_ty) || elem_ty->kind == IBMI_IR_TY_IND) {
+                        int is_vc = (elem_ty->kind == IBMI_IR_TY_VARCHAR) ? 1 : 0;
+                        eb_append(b, "ibmi_rt_lookup_ds_str(");
+                        em_emit_expr(ec, a[0], b);
+                        eb_printf(b, ", %s, %uu, (size_t)(%s), %uu, %uu, %uu, %d, %d, ",
+                                  raw_b.data, bref.ds->byte_size, off_b.data,
+                                  elem_len, stride, dim, is_vc, cmp_mode);
+                    } else {
+                        int nkind = (elem_ty->kind == IBMI_IR_TY_PACKED) ? 1
+                                  : (elem_ty->kind == IBMI_IR_TY_ZONED) ? 2
+                                  : (elem_ty->is_unsigned ? 4 : 3);
+                        eb_append(b, "ibmi_rt_lookup_ds_num(");
+                        em_emit_rescaled(ec, a[0], elem_ty->scale, 0, b);
+                        eb_printf(b, ", %s, %uu, (size_t)(%s), %d, %uu, %uu, %uu, %uu, %uu, %d, ",
+                                  raw_b.data, bref.ds->byte_size, off_b.data,
+                                  nkind, elem_ty->digits, elem_ty->scale,
+                                  elem_len, stride, dim, cmp_mode);
+                    }
                     if (na >= 3u) em_emit_rescaled(ec, a[2], 0u, 0, b);
                     else eb_append(b, "1LL");
                     eb_append(b, ", ");
                     if (na >= 4u) em_emit_rescaled(ec, a[3], 0u, 0, b);
                     else eb_printf(b, "%" PRId64 "LL", (int64_t)dim);
                     eb_append(b, ")");
+                    eb_free(&off_b);
+                    eb_free(&raw_b);
                     return;
                 }
             }
@@ -1758,13 +2023,13 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
             em_emit_lvalue(ec, a[1], &alv, &is_s, &is_ic, NULL);
             if (ibmi_ir_type_is_string(elem_ty)) {
                 unsigned stride = elem_ty->length > 0u ? elem_ty->length + 1u : 256u;
-                eb_append(b, "rpg_lookup_str(");
+                eb_append(b, "ibmi_rt_lookup_str(");
                 em_emit_expr(ec, a[0], b);
-                eb_printf(b, ", (const char *)(%s), %uu, %uu, ", alv.data, stride, dim);
+                eb_printf(b, ", (const char *)(%s), %uu, %uu, %d, ", alv.data, stride, dim, cmp_mode);
             } else {
-                eb_append(b, "rpg_lookup_num(");
+                eb_append(b, "ibmi_rt_lookup_num(");
                 em_emit_rescaled(ec, a[0], elem_ty->scale, 0, b);
-                eb_printf(b, ", (const ibmi_i128_t *)(%s), %uu, ", alv.data, dim);
+                eb_printf(b, ", (const ibmi_i128_t *)(%s), %uu, %d, ", alv.data, dim, cmp_mode);
             }
             if (na >= 3u) em_emit_rescaled(ec, a[2], 0u, 0, b);
             else eb_append(b, "1LL");
@@ -1793,26 +2058,53 @@ static void em_emit_bif(EmitCtx *ec, const IbmiIrExpr *e, EmitBuf *b)
 
 static void em_emit_call_arg_by_ref(EmitCtx *ec, const IbmiIrExpr *arg,
                                     const IbmiIrType *param_type,
-                                    int is_str_param,
+                                    int is_str_param, unsigned call_id,
                                     EmByteDsRef *spill_refs, size_t *n_spills,
                                     EmitBuf *pre_b, EmitBuf *arg_b)
 {
     EmByteDsRef abref;
-    if (em_resolve_byte_ds(ec, arg, &abref) && abref.field != NULL && *n_spills < 4u) {
+    if (em_resolve_byte_ds(ec, arg, &abref) && abref.field != NULL && *n_spills < 32u) {
         size_t slot = (*n_spills)++;
         spill_refs[slot] = abref;
         if (is_str_param) {
-            if (pre_b->len > 0u) eb_append(pre_b, ", ");
-            eb_printf(pre_b, "rpg_str_assign(ctx->ds_arg_buf[%zu], sizeof(ctx->ds_arg_buf[%zu]), ", slot, slot);
-            em_emit_byte_ds_read(ec, &abref, pre_b);
-            eb_append(pre_b, ")");
-            eb_printf(arg_b, "ctx->ds_arg_buf[%zu], sizeof(ctx->ds_arg_buf[%zu])", slot, slot);
+            size_t cap = abref.field->byte_len > 0u ? (size_t)abref.field->byte_len + 1u : 1024u;
+            if (param_type != NULL && param_type->length + 1u > cap) cap = (size_t)param_type->length + 1u;
+            if (cap < 1024u) cap = 1024u;
+            if (ec->proc_decls != NULL) {
+                eb_printf(ec->proc_decls, "    char *csp_%u_%zu = NULL; (void)csp_%u_%zu;\n",
+                          call_id, slot, call_id, slot);
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                eb_printf(pre_b, "(csp_%u_%zu = rpg_sbuf_alloc(&ctx->sb, %zuu), "
+                                 "rpg_str_assign(csp_%u_%zu, %zuu, ",
+                          call_id, slot, cap, call_id, slot, cap);
+                em_emit_byte_ds_read(ec, &abref, pre_b);
+                eb_append(pre_b, "))");
+                eb_printf(arg_b, "csp_%u_%zu, %zuu", call_id, slot, cap);
+            } else {
+                size_t fallback = slot & 3u;
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                eb_printf(pre_b, "rpg_str_assign(ctx->ds_arg_buf[%zu], sizeof(ctx->ds_arg_buf[%zu]), ", fallback, fallback);
+                em_emit_byte_ds_read(ec, &abref, pre_b);
+                eb_append(pre_b, ")");
+                eb_printf(arg_b, "ctx->ds_arg_buf[%zu], sizeof(ctx->ds_arg_buf[%zu])", fallback, fallback);
+            }
         } else {
-            if (pre_b->len > 0u) eb_append(pre_b, ", ");
-            eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = ", slot);
-            em_emit_byte_ds_read(ec, &abref, pre_b);
-            eb_append(pre_b, ")");
-            eb_printf(arg_b, "&ctx->ds_arg_i64[%zu]", slot);
+            if (ec->proc_decls != NULL) {
+                eb_printf(ec->proc_decls, "    ibmi_i128_t cnp_%u_%zu = 0; (void)cnp_%u_%zu;\n",
+                          call_id, slot, call_id, slot);
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                eb_printf(pre_b, "(cnp_%u_%zu = ", call_id, slot);
+                em_emit_byte_ds_read(ec, &abref, pre_b);
+                eb_append(pre_b, ")");
+                eb_printf(arg_b, "&cnp_%u_%zu", call_id, slot);
+            } else {
+                size_t fallback = slot & 3u;
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = ", fallback);
+                em_emit_byte_ds_read(ec, &abref, pre_b);
+                eb_append(pre_b, ")");
+                eb_printf(arg_b, "&ctx->ds_arg_i64[%zu]", fallback);
+            }
         }
         return;
     }
@@ -1846,21 +2138,36 @@ static void em_emit_call_arg_by_ref(EmitCtx *ec, const IbmiIrExpr *arg,
         EmitBuf lv;
         eb_init(&lv);
         em_emit_lvalue(ec, arg, &lv, &is_s, &is_ic, NULL);
-        if ((is_s || is_ic) && *n_spills < 4u) {
+        if ((is_s || is_ic) && *n_spills < 32u) {
             /* Non-byte-DS char/IND lvalue passed by ref to ibmi_i128_t * param */
             size_t slot = (*n_spills)++;
             memset(&spill_refs[slot], 0, sizeof(spill_refs[slot]));
             spill_refs[slot].ind_arg = arg;
             spill_refs[slot].ind_is_char = is_ic;
-            if (pre_b->len > 0u) eb_append(pre_b, ", ");
-            if (is_ic) {
-                eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = (ibmi_i128_t)((%s) == '1'))",
-                          slot, lv.data);
+            if (ec->proc_decls != NULL) {
+                eb_printf(ec->proc_decls, "    ibmi_i128_t cnp_%u_%zu = 0; (void)cnp_%u_%zu;\n",
+                          call_id, slot, call_id, slot);
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                if (is_ic) {
+                    eb_printf(pre_b, "(cnp_%u_%zu = (ibmi_i128_t)((%s) == '1'))",
+                              call_id, slot, lv.data);
+                } else {
+                    eb_printf(pre_b, "(cnp_%u_%zu = (ibmi_i128_t)((%s)[0] == '1'))",
+                              call_id, slot, lv.data);
+                }
+                eb_printf(arg_b, "&cnp_%u_%zu", call_id, slot);
             } else {
-                eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = (ibmi_i128_t)((%s)[0] == '1'))",
-                          slot, lv.data);
+                size_t fallback = slot & 3u;
+                if (pre_b->len > 0u) eb_append(pre_b, ", ");
+                if (is_ic) {
+                    eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = (ibmi_i128_t)((%s) == '1'))",
+                              fallback, lv.data);
+                } else {
+                    eb_printf(pre_b, "(ctx->ds_arg_i64[%zu] = (ibmi_i128_t)((%s)[0] == '1'))",
+                              fallback, lv.data);
+                }
+                eb_printf(arg_b, "&ctx->ds_arg_i64[%zu]", fallback);
             }
-            eb_printf(arg_b, "&ctx->ds_arg_i64[%zu]", slot);
         } else {
             eb_printf(arg_b, "&(%s)", lv.data);
         }
@@ -1869,9 +2176,17 @@ static void em_emit_call_arg_by_ref(EmitCtx *ec, const IbmiIrExpr *arg,
 }
 
 static void em_emit_ds_spill_writeback(EmitCtx *ec, const EmByteDsRef *ref,
-                                       size_t slot, EmitBuf *b)
+                                       unsigned call_id, size_t slot, EmitBuf *b)
 {
     EmitBuf raw_b, off_b;
+    char svar[48], nvar[48];
+    if (ec->proc_decls != NULL) {
+        snprintf(svar, sizeof(svar), "csp_%u_%zu", call_id, slot);
+        snprintf(nvar, sizeof(nvar), "cnp_%u_%zu", call_id, slot);
+    } else {
+        snprintf(svar, sizeof(svar), "ctx->ds_arg_buf[%zu]", slot & 3u);
+        snprintf(nvar, sizeof(nvar), "ctx->ds_arg_i64[%zu]", slot & 3u);
+    }
     if (ref == NULL || ref->ds == NULL || ref->field == NULL) {
         if (ref != NULL && ref->ind_arg != NULL) {
             int is_s = 0, is_ic = 0;
@@ -1879,10 +2194,10 @@ static void em_emit_ds_spill_writeback(EmitCtx *ec, const EmByteDsRef *ref,
             eb_init(&lv);
             em_emit_lvalue(ec, ref->ind_arg, &lv, &is_s, &is_ic, NULL);
             if (ref->ind_is_char) {
-                eb_printf(b, "((%s) = (ctx->ds_arg_i64[%zu] != 0) ? '1' : '0')", lv.data, slot);
+                eb_printf(b, "((%s) = (%s != 0) ? '1' : '0')", lv.data, nvar);
             } else {
-                eb_printf(b, "rpg_str_assign(%s, sizeof(%s), (ctx->ds_arg_i64[%zu] != 0) ? \"1\" : \"0\")",
-                          lv.data, lv.data, slot);
+                eb_printf(b, "rpg_str_assign(%s, sizeof(%s), (%s != 0) ? \"1\" : \"0\")",
+                          lv.data, lv.data, nvar);
             }
             eb_free(&lv);
             return;
@@ -1895,30 +2210,30 @@ static void em_emit_ds_spill_writeback(EmitCtx *ec, const EmByteDsRef *ref,
     em_emit_ds_raw_ptr(ec, ref, &raw_b);
     em_emit_ds_field_off(ec, ref, &off_b);
     if (ref->field->type.kind == IBMI_IR_TY_VARCHAR) {
-        eb_printf(b, "ibmi_rt_ds_set_varchar(%s, %uu, %s, %uu, ctx->ds_arg_buf[%zu])",
+        eb_printf(b, "ibmi_rt_ds_set_varchar(%s, %uu, %s, %uu, %s)",
                   raw_b.data, ref->ds->byte_size, off_b.data,
-                  ref->field->type.length > 0u ? ref->field->type.length : 1u, slot);
+                  ref->field->type.length > 0u ? ref->field->type.length : 1u, svar);
     } else if (ibmi_ir_type_is_string(&ref->field->type)) {
-        eb_printf(b, "ibmi_rt_ds_set_char(%s, %uu, %s, %uu, ctx->ds_arg_buf[%zu])",
+        eb_printf(b, "ibmi_rt_ds_set_char(%s, %uu, %s, %uu, %s)",
                   raw_b.data, ref->ds->byte_size, off_b.data,
-                  ref->field->byte_len > 0u ? ref->field->byte_len : 1u, slot);
+                  ref->field->byte_len > 0u ? ref->field->byte_len : 1u, svar);
     } else if (ref->field->type.kind == IBMI_IR_TY_IND) {
-        eb_printf(b, "ibmi_rt_ds_set_char(%s, %uu, %s, 1u, (ctx->ds_arg_i64[%zu] != 0) ? \"1\" : \"0\")",
-                  raw_b.data, ref->ds->byte_size, off_b.data, slot);
+        eb_printf(b, "ibmi_rt_ds_set_char(%s, %uu, %s, 1u, (%s != 0) ? \"1\" : \"0\")",
+                  raw_b.data, ref->ds->byte_size, off_b.data, nvar);
     } else if (ref->field->type.kind == IBMI_IR_TY_PACKED) {
-        eb_printf(b, "ibmi_rt_ds_set_packed128(%s, %uu, %s, %uu, %uu, ctx->ds_arg_i64[%zu], %uu)",
+        eb_printf(b, "ibmi_rt_ds_set_packed128(%s, %uu, %s, %uu, %uu, %s, %uu)",
                   raw_b.data, ref->ds->byte_size, off_b.data,
-                  ref->field->type.digits, ref->field->type.scale, slot,
+                  ref->field->type.digits, ref->field->type.scale, nvar,
                   ref->field->type.scale);
     } else if (ref->field->type.kind == IBMI_IR_TY_ZONED) {
-        eb_printf(b, "ibmi_rt_ds_set_zoned128(%s, %uu, %s, %uu, %uu, ctx->ds_arg_i64[%zu], %uu)",
+        eb_printf(b, "ibmi_rt_ds_set_zoned128(%s, %uu, %s, %uu, %uu, %s, %uu)",
                   raw_b.data, ref->ds->byte_size, off_b.data,
-                  ref->field->type.digits, ref->field->type.scale, slot,
+                  ref->field->type.digits, ref->field->type.scale, nvar,
                   ref->field->type.scale);
     } else {
-        eb_printf(b, "ibmi_rt_ds_set_int(%s, %uu, %s, %uu, (int64_t)ctx->ds_arg_i64[%zu])",
+        eb_printf(b, "ibmi_rt_ds_set_int(%s, %uu, %s, %uu, (int64_t)%s)",
                   raw_b.data, ref->ds->byte_size, off_b.data,
-                  ref->field->byte_len > 0u ? ref->field->byte_len : 4u, slot);
+                  ref->field->byte_len > 0u ? ref->field->byte_len : 4u, nvar);
     }
     eb_free(&raw_b);
     eb_free(&off_b);
@@ -1933,7 +2248,8 @@ static void em_emit_call_expr(EmitCtx *ec, const char *callee,
     size_t i;
     int returns_str = 0;
     int returns_void = 0;
-    EmByteDsRef spills[4];
+    unsigned call_id = ++ec->tmp_seq;
+    EmByteDsRef spills[32];
     size_t n_spills = 0u;
     EmitBuf pre_b, call_b;
 
@@ -1969,27 +2285,44 @@ static void em_emit_call_expr(EmitCtx *ec, const char *callee,
                             em_emit_expr(ec, arg, &call_b);
                         }
                     } else {
-                        em_emit_call_arg_by_ref(ec, arg, &pv->type, 1, spills, &n_spills, &pre_b, &call_b);
+                        em_emit_call_arg_by_ref(ec, arg, &pv->type, 1, call_id, spills, &n_spills, &pre_b, &call_b);
                     }
                 } else {
-                    if (pv->is_const || pv->is_value) {
+                    if (pv->dim > 0u) {
+                        int is_s = 0, is_ic = 0;
+                        EmitBuf alv;
+                        eb_init(&alv);
+                        em_emit_lvalue(ec, arg, &alv, &is_s, &is_ic, NULL);
+                        eb_append(&call_b, alv.data);
+                        eb_free(&alv);
+                    } else if (pv->is_const || pv->is_value) {
                         em_emit_rescaled(ec, arg, pv->type.scale, 0, &call_b);
                     } else {
-                        em_emit_call_arg_by_ref(ec, arg, &pv->type, 0, spills, &n_spills, &pre_b, &call_b);
+                        em_emit_call_arg_by_ref(ec, arg, &pv->type, 0, call_id, spills, &n_spills, &pre_b, &call_b);
                     }
                 }
             } else {
                 if (em_is_str_or_ds(&pv->type)) {
                     if (pv->is_const || pv->is_value) eb_append(&call_b, ", \"\"");
-                    else eb_append(&call_b, ", rpg_sbuf_next(&ctx->sb), 512u");
+                    else {
+                        uint32_t need = em_ret_buf_need(ec, target_proc, &pv->type);
+                        if (need < 1024u) need = 1024u;
+                        eb_printf(&call_b, ", rpg_sbuf_alloc(&ctx->sb, %uu), %uu", need, need);
+                    }
                 } else {
-                    if (pv->is_const || pv->is_value) eb_append(&call_b, ", 0LL");
+                    if (pv->dim > 0u) {
+                        size_t need = (size_t)pv->dim * sizeof(int64_t) * 2u;
+                        eb_printf(&call_b, ", (ibmi_i128_t *)rpg_sbuf_alloc(&ctx->sb, %zuu)", need);
+                    }
+                    else if (pv->is_const || pv->is_value) eb_append(&call_b, ", 0LL");
                     else eb_append(&call_b, ", &ctx->dummy_i64");
                 }
             }
         }
         if (returns_str) {
-            eb_append(&call_b, ", rpg_sbuf_next(&ctx->sb), 512u");
+            uint32_t need = em_ret_buf_need(ec, target_proc, &target_proc->ret_type);
+            if (need < 1024u) need = 1024u;
+            eb_printf(&call_b, ", rpg_sbuf_alloc(&ctx->sb, %uu), %uu", need, need);
         }
         eb_append(&call_b, ")");
     } else if (pr != NULL && pr->ext_kind == IBMI_IR_EXT_BOUND
@@ -2031,27 +2364,44 @@ static void em_emit_call_expr(EmitCtx *ec, const char *callee,
                             em_emit_expr(ec, arg, &call_b);
                         }
                     } else {
-                        em_emit_call_arg_by_ref(ec, arg, &pp->type, 1, spills, &n_spills, &pre_b, &call_b);
+                        em_emit_call_arg_by_ref(ec, arg, &pp->type, 1, call_id, spills, &n_spills, &pre_b, &call_b);
                     }
                 } else {
-                    if (pp->is_const || pp->is_value) {
+                    if (pp->dim > 0u) {
+                        int is_s = 0, is_ic = 0;
+                        EmitBuf alv;
+                        eb_init(&alv);
+                        em_emit_lvalue(ec, arg, &alv, &is_s, &is_ic, NULL);
+                        eb_append(&call_b, alv.data);
+                        eb_free(&alv);
+                    } else if (pp->is_const || pp->is_value) {
                         em_emit_rescaled(ec, arg, pp->type.scale, 0, &call_b);
                     } else {
-                        em_emit_call_arg_by_ref(ec, arg, &pp->type, 0, spills, &n_spills, &pre_b, &call_b);
+                        em_emit_call_arg_by_ref(ec, arg, &pp->type, 0, call_id, spills, &n_spills, &pre_b, &call_b);
                     }
                 }
             } else {
                 if (em_is_str_or_ds(&pp->type)) {
                     if (pp->is_const || pp->is_value) eb_append(&call_b, ", \"\"");
-                    else eb_append(&call_b, ", rpg_sbuf_next(&ctx->sb), 512u");
+                    else {
+                        uint32_t need = em_ret_buf_need(ec, NULL, &pp->type);
+                        if (need < 1024u) need = 1024u;
+                        eb_printf(&call_b, ", rpg_sbuf_alloc(&ctx->sb, %uu), %uu", need, need);
+                    }
                 } else {
-                    if (pp->is_const || pp->is_value) eb_append(&call_b, ", 0LL");
+                    if (pp->dim > 0u) {
+                        size_t need = (size_t)pp->dim * sizeof(int64_t) * 2u;
+                        eb_printf(&call_b, ", (ibmi_i128_t *)rpg_sbuf_alloc(&ctx->sb, %zuu)", need);
+                    }
+                    else if (pp->is_const || pp->is_value) eb_append(&call_b, ", 0LL");
                     else eb_append(&call_b, ", &ctx->dummy_i64");
                 }
             }
         }
         if (returns_str) {
-            eb_append(&call_b, ", rpg_sbuf_next(&ctx->sb), 512u");
+            uint32_t need = em_ret_buf_need(ec, NULL, &pr->ret_type);
+            if (need < 1024u) need = 1024u;
+            eb_printf(&call_b, ", rpg_sbuf_alloc(&ctx->sb, %uu), %uu", need, need);
         }
         eb_append(&call_b, ")");
     } else {
@@ -2064,30 +2414,43 @@ static void em_emit_call_expr(EmitCtx *ec, const char *callee,
     if (n_spills == 0u) {
         eb_append(b, call_b.data != NULL ? call_b.data : "0LL");
     } else {
+        char tsv[48], tnv[48];
+        if (ec->proc_decls != NULL) {
+            if (!returns_void && returns_str) {
+                eb_printf(ec->proc_decls, "    const char *ctmp_s_%u = NULL; (void)ctmp_s_%u;\n", call_id, call_id);
+            } else if (!returns_void) {
+                eb_printf(ec->proc_decls, "    ibmi_i128_t ctmp_n_%u = 0; (void)ctmp_n_%u;\n", call_id, call_id);
+            }
+            snprintf(tsv, sizeof(tsv), "ctmp_s_%u", call_id);
+            snprintf(tnv, sizeof(tnv), "ctmp_n_%u", call_id);
+        } else {
+            snprintf(tsv, sizeof(tsv), "ctx->tmp_str");
+            snprintf(tnv, sizeof(tnv), "ctx->tmp_i64");
+        }
         eb_append(b, "(");
         eb_append(b, pre_b.data);
         eb_append(b, ", ");
         if (returns_void) {
             eb_append(b, call_b.data);
         } else if (returns_str) {
-            eb_append(b, "(ctx->tmp_str = ");
+            eb_printf(b, "(%s = ", tsv);
             eb_append(b, call_b.data);
             eb_append(b, ")");
         } else {
-            eb_append(b, "(ctx->tmp_i64 = ");
+            eb_printf(b, "(%s = ", tnv);
             eb_append(b, call_b.data);
             eb_append(b, ")");
         }
         for (i = 0u; i < n_spills; i++) {
             eb_append(b, ", ");
-            em_emit_ds_spill_writeback(ec, &spills[i], i, b);
+            em_emit_ds_spill_writeback(ec, &spills[i], call_id, i, b);
         }
         if (returns_void) {
             eb_append(b, ", (void)0)");
         } else if (returns_str) {
-            eb_append(b, ", ctx->tmp_str)");
+            eb_printf(b, ", %s)", tsv);
         } else {
-            eb_append(b, ", ctx->tmp_i64)");
+            eb_printf(b, ", %s)", tnv);
         }
     }
     eb_free(&pre_b);
@@ -2394,13 +2757,17 @@ static void em_emit_sql_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             EmByteDsRef bref;
             if (em_resolve_byte_ds(ec, s->u.sql.into_vars[i], &bref)
                     && bref.field == NULL && bref.ds != NULL && bref.ds->n_fields > 0u) {
-                total_outs += bref.ds->n_fields;
+                size_t fi;
+                for (fi = 0u; fi < bref.ds->n_fields; fi++) {
+                    if (em_ds_field_overlaps_prior(bref.ds, fi)) continue;
+                    total_outs += 1u;
+                }
             } else {
                 total_outs += 1u;
             }
         }
         em_indent(o, depth + 1);
-        eb_printf(o, "IbmiRpgSqlVal o_[%zu];\n", total_outs);
+        eb_printf(o, "IbmiRpgSqlVal o_[%zu];\n", total_outs > 0u ? total_outs : 1u);
         for (i = 0u; i < s->u.sql.n_into_vars; i++) {
             const IbmiIrExpr *oe = s->u.sql.into_vars[i];
             EmByteDsRef bref;
@@ -2425,8 +2792,21 @@ static void em_emit_sql_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             } else if (em_resolve_byte_ds(ec, oe, &bref)
                     && bref.field == NULL && bref.ds != NULL && bref.ds->n_fields > 0u) {
                 size_t fi;
+                const IbmiIrVar *ind_arr = NULL;
+                int has_ind = (s->u.sql.into_inds != NULL && s->u.sql.into_inds[i] != NULL);
+                if (has_ind && s->u.sql.into_inds[i]->kind == IBMI_IR_EXPR_VAR
+                        && s->u.sql.into_inds[i]->u.var.index == NULL
+                        && s->u.sql.into_inds[i]->u.var.field[0] == '\0') {
+                    const IbmiIrVar *iv = ibmi_ir_find_var(ec->m, ec->proc, s->u.sql.into_inds[i]->u.var.name);
+                    if (iv != NULL && iv->dim > 0u && !iv->is_ds_alias) ind_arr = iv;
+                }
+                if (has_ind && ind_arr == NULL) {
+                    em_indent(o, depth + 1);
+                    eb_printf(o, "int16_t sqli_%zu = 0;\n", i);
+                }
                 for (fi = 0u; fi < bref.ds->n_fields; fi++) {
                     const IbmiIrDsField *df = &bref.ds->fields[fi];
+                    if (em_ds_field_overlaps_prior(bref.ds, fi)) continue;
                     em_indent(o, depth + 1);
                     if (ibmi_ir_type_is_string(&df->type)) {
                         uint32_t cap = df->type.length > 0u ? df->type.length + 1u : 256u;
@@ -2437,6 +2817,15 @@ static void em_emit_sql_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                         eb_printf(o, "ibmi_i128_t sqlo_%zu = 0; "
                                      "ibmi_rt_sqlval_out_dec128(&o_[%zu], &sqlo_%zu, %uu);\n",
                                   oi, oi, oi, df->type.scale);
+                    }
+                    if (has_ind) {
+                        em_indent(o, depth + 1);
+                        if (ind_arr != NULL) {
+                            eb_printf(o, "int16_t sqli_%zu_%zu = 0; ibmi_rt_sqlval_set_out_ind(&o_[%zu], &sqli_%zu_%zu);\n",
+                                      i, oi, oi, i, oi);
+                        } else if (fi == 0u) {
+                            eb_printf(o, "ibmi_rt_sqlval_set_out_ind(&o_[%zu], &sqli_%zu);\n", oi, i);
+                        }
                     }
                     oi++;
                 }
@@ -2568,19 +2957,40 @@ static void em_emit_sql_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                 } else if (em_resolve_byte_ds(ec, s->u.sql.into_vars[i], &bref)
                         && bref.field == NULL && bref.ds != NULL && bref.ds->n_fields > 0u) {
                     EmitBuf raw_b;
-                    size_t fi;
+                    size_t fi, dsi = 0u;
+                    const IbmiIrVar *ind_arr = NULL;
+                    int has_ind = (s->u.sql.into_inds != NULL && s->u.sql.into_inds[i] != NULL);
+                    if (has_ind && s->u.sql.into_inds[i]->kind == IBMI_IR_EXPR_VAR
+                            && s->u.sql.into_inds[i]->u.var.index == NULL
+                            && s->u.sql.into_inds[i]->u.var.field[0] == '\0') {
+                        const IbmiIrVar *iv = ibmi_ir_find_var(ec->m, ec->proc, s->u.sql.into_inds[i]->u.var.name);
+                        if (iv != NULL && iv->dim > 0u && !iv->is_ds_alias) ind_arr = iv;
+                    }
                     eb_init(&raw_b);
                     em_emit_ds_raw_ptr(ec, &bref, &raw_b);
                     for (fi = 0u; fi < bref.ds->n_fields; fi++) {
                         char off_s[32], vbuf[32];
+                        if (em_ds_field_overlaps_prior(bref.ds, fi)) continue;
                         snprintf(off_s, sizeof(off_s), "%uu", bref.ds->fields[fi].byte_offset);
                         snprintf(vbuf, sizeof(vbuf), "sqlo_%zu", oi);
                         em_indent(o, depth + 2);
                         em_emit_byte_ds_set_val(raw_b.data, bref.ds->byte_size, off_s,
                                                 &bref.ds->fields[fi], vbuf, o);
+                        if (ind_arr != NULL && dsi < ind_arr->dim) {
+                            int is_s = 0, is_ic = 0;
+                            EmitBuf ilv;
+                            eb_init(&ilv);
+                            em_emit_lvalue(ec, s->u.sql.into_inds[i], &ilv, &is_s, &is_ic, NULL);
+                            em_indent(o, depth + 2);
+                            eb_printf(o, "%s[%zu] = (ibmi_i128_t)sqli_%zu_%zu;\n",
+                                      ilv.data, dsi, i, oi);
+                            eb_free(&ilv);
+                        }
+                        dsi++;
                         oi++;
                     }
                     eb_free(&raw_b);
+                    if (ind_arr != NULL) continue;
                 } else {
                     oi++;
                 }
@@ -2892,7 +3302,7 @@ static void em_emit_file_io_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                   fcname, fcname);
         if (ec->monitor_depth > 0 && !s->u.file_io.err_ext) {
             em_indent(o, depth + 1);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
+            eb_printf(o, "if (ctx->last_error) { ctx->err_raised = 1; goto rpg_mon_%u; }\n", ec->monitor_id);
         }
         em_indent(o, depth);
         eb_append(o, "}\n");
@@ -3255,7 +3665,7 @@ static void em_emit_file_io_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
     eb_append(o, "}\n");
     if (ec->monitor_depth > 0 && !s->u.file_io.err_ext) {
         em_indent(o, depth);
-        eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
+        eb_printf(o, "if (ctx->last_error) { ctx->err_raised = 1; goto rpg_mon_%u; }\n", ec->monitor_id);
     }
 }
 
@@ -3302,17 +3712,16 @@ static void em_emit_extpgm_call(EmitCtx *ec, const IbmiIrStmt *s,
             eb_append(o, "if (ibmi_rt_qcmdexc(ctx->job, \"\", 0u, cerr_, sizeof(cerr_)) != 0) {\n");
         }
         em_indent(o, depth + 2);
-        eb_append(o, "ctx->last_error = 1; ctx->last_status = 202;\n");
+        eb_append(o, "ctx->last_error = 1; ctx->last_status = 202;");
+        if (!s->u.call.err_ext) eb_append(o, " ctx->err_raised = 1;");
+        eb_append(o, "\n");
         em_indent(o, depth + 1);
         eb_append(o, "} else {\n");
         em_indent(o, depth + 2);
         eb_append(o, "ctx->last_error = 0; ctx->last_status = 0;\n");
         em_indent(o, depth + 1);
         eb_append(o, "}\n");
-        if (ec->monitor_depth > 0 && !s->u.call.err_ext) {
-            em_indent(o, depth + 1);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
-        }
+        em_emit_err_check(ec, o, depth + 1, s->u.call.err_ext);
         em_indent(o, depth);
         eb_append(o, "}\n");
         return;
@@ -3332,13 +3741,62 @@ static void em_emit_extpgm_call(EmitCtx *ec, const IbmiIrStmt *s,
             em_indent(o, depth + 1);
             if (arg->kind == IBMI_IR_EXPR_VAR && arg->u.var.index == NULL && arg->u.var.field[0] == '\0') {
                 const IbmiIrVar *av = ibmi_ir_find_var(ec->m, ec->proc, arg->u.var.name);
-                if (av != NULL && av->dim > 0u) {
+                if (av != NULL && av->dim > 0u && !av->is_ds_alias) {
                     int is_s = 0, is_ic = 0;
                     EmitBuf alv;
                     eb_init(&alv);
                     em_emit_lvalue(ec, arg, &alv, &is_s, &is_ic, NULL);
-                    eb_printf(o, "cargs_[%zu].ptr = (void *)(%s); cargs_[%zu].size = sizeof(%s);\n",
-                              i, alv.data, i, alv.data);
+                    if (av->type.kind == IBMI_IR_TY_DS) {
+                        eb_printf(o, "cargs_[%zu].ptr = (void *)(%s); cargs_[%zu].size = sizeof(%s);\n",
+                                  i, alv.data, i, alv.data);
+                    } else if (av->type.kind == IBMI_IR_TY_PACKED) {
+                        int plen = ibmi_dec_packed_length(av->type.digits);
+                        if (plen < 1) plen = 4;
+                        eb_printf(o, "uint8_t ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { "
+                                     "(void)ibmi_rt_packed_encode128(%s[ai_], %uu, ca_%zu + ai_ * %du, %du); } "
+                                     "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = %uu;\n",
+                                  i, av->dim * (unsigned)plen, av->dim,
+                                  alv.data, av->type.digits, i, plen, plen,
+                                  i, i, i, av->dim * (unsigned)plen);
+                    } else if (av->type.kind == IBMI_IR_TY_ZONED) {
+                        unsigned zlen = av->type.digits > 0u ? av->type.digits : 5u;
+                        eb_printf(o, "uint8_t ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { "
+                                     "(void)ibmi_rt_zoned_encode128(%s[ai_], %uu, ca_%zu + ai_ * %uu); } "
+                                     "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = %uu;\n",
+                                  i, av->dim * zlen, av->dim,
+                                  alv.data, zlen, i, zlen,
+                                  i, i, i, av->dim * zlen);
+                    } else if (av->type.kind == IBMI_IR_TY_INT) {
+                        if (av->type.digits <= 5u) {
+                            eb_printf(o, "int16_t ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ca_%zu[ai_] = (int16_t)%s[ai_]; } "
+                                         "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = sizeof(ca_%zu);\n",
+                                      i, av->dim, av->dim, i, alv.data, i, i, i, i);
+                        } else if (av->type.digits <= 10u) {
+                            eb_printf(o, "int32_t ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ca_%zu[ai_] = (int32_t)%s[ai_]; } "
+                                         "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = sizeof(ca_%zu);\n",
+                                      i, av->dim, av->dim, i, alv.data, i, i, i, i);
+                        } else {
+                            eb_printf(o, "int64_t ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ca_%zu[ai_] = (int64_t)%s[ai_]; } "
+                                         "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = sizeof(ca_%zu);\n",
+                                      i, av->dim, av->dim, i, alv.data, i, i, i, i);
+                        }
+                    } else if (av->type.kind == IBMI_IR_TY_IND) {
+                        eb_printf(o, "char ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ca_%zu[ai_] = %s[ai_] ? '1' : '0'; } "
+                                     "cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = %uu;\n",
+                                  i, av->dim, av->dim, i, alv.data, i, i, i, av->dim);
+                    } else {
+                        unsigned clen = av->type.length > 0u ? av->type.length : 1u;
+                        unsigned ccap = clen + 1u;
+                        const IbmiIrVar *lav = em_find_local_var(ec->proc, arg->u.var.name);
+                        int is_pstr = (lav != NULL && lav->is_param);
+                        eb_printf(o, "char ca_%zu[%u]; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { "
+                                     "rpg_copy_pad(ca_%zu + ai_ * %uu, %uu, ",
+                                  i, av->dim * clen, av->dim, i, clen, clen);
+                        if (is_pstr) eb_printf(o, "(%s + ai_ * %uu)", alv.data, ccap);
+                        else eb_printf(o, "%s[ai_]", alv.data);
+                        eb_printf(o, "); } cargs_[%zu].ptr = ca_%zu; cargs_[%zu].size = %uu;\n",
+                                  i, i, i, av->dim * clen);
+                    }
                     eb_free(&alv);
                     em_indent(o, depth + 1);
                     eb_printf(o, "cargs_[%zu].flags = %s;\n", i, is_const ? "IBMI_ARG_IN" : "IBMI_ARG_INOUT");
@@ -3448,7 +3906,9 @@ static void em_emit_extpgm_call(EmitCtx *ec, const IbmiIrStmt *s,
                   na > 0u ? "cargs_" : "NULL", na);
     }
     em_indent(o, depth + 2);
-    eb_append(o, "ctx->last_error = 1; ctx->last_status = 202;\n");
+    eb_append(o, "ctx->last_error = 1; ctx->last_status = 202;");
+    if (!s->u.call.err_ext) eb_append(o, " ctx->err_raised = 1;");
+    eb_append(o, "\n");
     em_indent(o, depth + 1);
     eb_append(o, "} else {\n");
     em_indent(o, depth + 2);
@@ -3462,7 +3922,45 @@ static void em_emit_extpgm_call(EmitCtx *ec, const IbmiIrStmt *s,
         if (is_const || (arg->kind != IBMI_IR_EXPR_VAR && arg->kind != IBMI_IR_EXPR_IND)) continue;
         if (arg->kind == IBMI_IR_EXPR_VAR && arg->u.var.index == NULL && arg->u.var.field[0] == '\0') {
             const IbmiIrVar *av = ibmi_ir_find_var(ec->m, ec->proc, arg->u.var.name);
-            if (av != NULL && av->dim > 0u) continue;
+            if (av != NULL && av->dim > 0u && !av->is_ds_alias) {
+                if (av->type.kind != IBMI_IR_TY_DS) {
+                    int is_s = 0, is_ic = 0;
+                    EmitBuf alv;
+                    eb_init(&alv);
+                    em_emit_lvalue(ec, arg, &alv, &is_s, &is_ic, NULL);
+                    em_indent(o, depth + 2);
+                    if (av->type.kind == IBMI_IR_TY_PACKED) {
+                        int plen = ibmi_dec_packed_length(av->type.digits);
+                        if (plen < 1) plen = 4;
+                        eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) { "
+                                     "(void)ibmi_rt_packed_decode128(ca_%zu + ai_ * %du, %du, %uu, &%s[ai_]); }\n",
+                                  av->dim, i, plen, plen, av->type.digits, alv.data);
+                    } else if (av->type.kind == IBMI_IR_TY_ZONED) {
+                        unsigned zlen = av->type.digits > 0u ? av->type.digits : 5u;
+                        eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) { "
+                                     "(void)ibmi_rt_zoned_decode128(ca_%zu + ai_ * %uu, %uu, &%s[ai_]); }\n",
+                                  av->dim, i, zlen, zlen, alv.data);
+                    } else if (av->type.kind == IBMI_IR_TY_INT) {
+                        eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) { %s[ai_] = (ibmi_i128_t)ca_%zu[ai_]; }\n",
+                                  av->dim, alv.data, i);
+                    } else if (av->type.kind == IBMI_IR_TY_IND) {
+                        eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) { %s[ai_] = (ca_%zu[ai_] == '1' || ca_%zu[ai_] == 1) ? 1LL : 0LL; }\n",
+                                  av->dim, alv.data, i, i);
+                    } else {
+                        unsigned clen = av->type.length > 0u ? av->type.length : 1u;
+                        unsigned ccap = clen + 1u;
+                        const IbmiIrVar *lav = em_find_local_var(ec->proc, arg->u.var.name);
+                        int is_pstr = (lav != NULL && lav->is_param);
+                        eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) { char tb_[%u]; "
+                                     "memcpy(tb_, ca_%zu + ai_ * %uu, %uu); tb_[%u] = '\\0'; ",
+                                  av->dim, ccap, i, clen, clen, clen);
+                        if (is_pstr) eb_printf(o, "rpg_str_assign(%s + ai_ * %uu, %uu, tb_); }\n", alv.data, ccap, ccap);
+                        else eb_printf(o, "rpg_str_assign(%s[ai_], %uu, tb_); }\n", alv.data, ccap);
+                    }
+                    eb_free(&alv);
+                }
+                continue;
+            }
         }
         {
             EmByteDsRef dref;
@@ -3549,10 +4047,7 @@ static void em_emit_extpgm_call(EmitCtx *ec, const IbmiIrStmt *s,
     }
     em_indent(o, depth + 1);
     eb_append(o, "}\n");
-    if (ec->monitor_depth > 0 && !s->u.call.err_ext) {
-        em_indent(o, depth + 1);
-        eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
-    }
+    em_emit_err_check(ec, o, depth + 1, s->u.call.err_ext);
     em_indent(o, depth);
     eb_append(o, "}\n");
 }
@@ -3723,10 +4218,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             em_emit_byte_ds_write(ec, &bref, s->u.assign.op, s->u.assign.rhs,
                                   s->u.assign.half_adjust, s->u.assign.right_adjust,
                                   s->u.assign.move_no_pad, depth);
-            if (ec->monitor_depth > 0) {
-                em_indent(o, depth);
-                eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
-            }
+            em_emit_err_check(ec, o, depth, s->u.assign.err_ext);
             break;
         }
         /* Whole-array assignment for standalone arrays (e.g. ARR = *BLANKS / ARR = val / ARR1 = ARR2) */
@@ -3773,7 +4265,25 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                     eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", cnt);
                     em_indent(o, depth + 1);
                     if (a_is_str) {
-                        eb_printf(o, "rpg_str_assign(%s, %uu, %s);\n", lhs_elem, acap, rhs_elem);
+                        if (s->u.assign.op == IBMI_IR_ASSIGN_ADD) {
+                            eb_printf(o, "rpg_str_assign(%s, %uu, rpg_str_cat(&ctx->sb, %s, %s));\n",
+                                      lhs_elem, acap, lhs_elem, rhs_elem);
+                        } else {
+                            eb_printf(o, "rpg_str_assign(%s, %uu, %s);\n", lhs_elem, acap, rhs_elem);
+                        }
+                    } else if (s->u.assign.op == IBMI_IR_ASSIGN_ADD || s->u.assign.op == IBMI_IR_ASSIGN_SUB) {
+                        eb_printf(o, "%s = rpg_safe_%s(ctx, %s, rpg_rescale(%s, %uu, %uu, %d));\n",
+                                  lhs_elem, s->u.assign.op == IBMI_IR_ASSIGN_ADD ? "add" : "sub",
+                                  lhs_elem, rhs_elem, rv->type.scale, av->type.scale,
+                                  s->u.assign.half_adjust ? 1 : 0);
+                    } else if (s->u.assign.op == IBMI_IR_ASSIGN_MUL) {
+                        eb_printf(o, "%s = rpg_safe_mul_round(ctx, %s, %uu, %s, %uu, %uu, %d);\n",
+                                  lhs_elem, lhs_elem, av->type.scale, rhs_elem, rv->type.scale,
+                                  av->type.scale, s->u.assign.half_adjust ? 1 : 0);
+                    } else if (s->u.assign.op == IBMI_IR_ASSIGN_DIV) {
+                        eb_printf(o, "%s = rpg_safe_div(ctx, %s, %uu, %s, %uu, %uu, %d);\n",
+                                  lhs_elem, lhs_elem, av->type.scale, rhs_elem, rv->type.scale,
+                                  av->type.scale, s->u.assign.half_adjust ? 1 : 0);
                     } else {
                         eb_printf(o, "%s = rpg_rescale(%s, %uu, %uu, %d);\n",
                                   lhs_elem, rhs_elem, rv->type.scale, av->type.scale,
@@ -3793,25 +4303,52 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                     eb_printf(o, "for (size_t ai_ = 0u; ai_ < %uu; ai_++) {\n", cnt);
                     em_indent(o, depth + 1);
                     if (a_is_str) {
-                        eb_printf(o, "rpg_str_assign(%s, %uu, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, (size_t)(%s) + ai_ * %uu, %uu));\n",
-                                  lhs_elem, acap, rraw_b.data, rbref.ds->byte_size, roff_b.data,
-                                  rstride, rbref.field->byte_len > 0u ? rbref.field->byte_len : 1u);
-                    } else if (rbref.field->type.kind == IBMI_IR_TY_PACKED) {
-                        eb_printf(o, "%s = rpg_rescale(ibmi_rt_ds_get_packed128(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %uu, %uu), %uu, %uu, %d);\n",
-                                  lhs_elem, rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
-                                  rbref.field->type.digits, rbref.field->type.scale, rbref.field->type.scale,
-                                  rbref.field->type.scale, av->type.scale, s->u.assign.half_adjust ? 1 : 0);
-                    } else if (rbref.field->type.kind == IBMI_IR_TY_ZONED) {
-                        eb_printf(o, "%s = rpg_rescale(ibmi_rt_ds_get_zoned128(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %uu, %uu), %uu, %uu, %d);\n",
-                                  lhs_elem, rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
-                                  rbref.field->type.digits, rbref.field->type.scale, rbref.field->type.scale,
-                                  rbref.field->type.scale, av->type.scale, s->u.assign.half_adjust ? 1 : 0);
+                        if (s->u.assign.op == IBMI_IR_ASSIGN_ADD) {
+                            eb_printf(o, "rpg_str_assign(%s, %uu, rpg_str_cat(&ctx->sb, %s, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, (size_t)(%s) + ai_ * %uu, %uu)));\n",
+                                      lhs_elem, acap, lhs_elem, rraw_b.data, rbref.ds->byte_size, roff_b.data,
+                                      rstride, rbref.field->byte_len > 0u ? rbref.field->byte_len : 1u);
+                        } else {
+                            eb_printf(o, "rpg_str_assign(%s, %uu, rpg_ds_get_str_tmp(&ctx->sb, %s, %uu, (size_t)(%s) + ai_ * %uu, %uu));\n",
+                                      lhs_elem, acap, rraw_b.data, rbref.ds->byte_size, roff_b.data,
+                                      rstride, rbref.field->byte_len > 0u ? rbref.field->byte_len : 1u);
+                        }
                     } else {
-                        eb_printf(o, "%s = rpg_rescale((ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %d), 0u, %uu, %d);\n",
-                                  lhs_elem, rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
-                                  rbref.field->byte_len > 0u ? rbref.field->byte_len : 4u,
-                                  rbref.field->type.is_unsigned ? 1 : 0,
-                                  av->type.scale, s->u.assign.half_adjust ? 1 : 0);
+                        char rel_v[512];
+                        if (rbref.field->type.kind == IBMI_IR_TY_PACKED) {
+                            snprintf(rel_v, sizeof(rel_v),
+                                     "ibmi_rt_ds_get_packed128(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %uu, %uu)",
+                                     rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
+                                     rbref.field->type.digits, rbref.field->type.scale, rbref.field->type.scale);
+                        } else if (rbref.field->type.kind == IBMI_IR_TY_ZONED) {
+                            snprintf(rel_v, sizeof(rel_v),
+                                     "ibmi_rt_ds_get_zoned128(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %uu, %uu)",
+                                     rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
+                                     rbref.field->type.digits, rbref.field->type.scale, rbref.field->type.scale);
+                        } else {
+                            snprintf(rel_v, sizeof(rel_v),
+                                     "(ibmi_i128_t)ibmi_rt_ds_get_int(%s, %uu, (size_t)(%s) + ai_ * %uu, %uu, %d)",
+                                     rraw_b.data, rbref.ds->byte_size, roff_b.data, rstride,
+                                     rbref.field->byte_len > 0u ? rbref.field->byte_len : 4u,
+                                     rbref.field->type.is_unsigned ? 1 : 0);
+                        }
+                        if (s->u.assign.op == IBMI_IR_ASSIGN_ADD || s->u.assign.op == IBMI_IR_ASSIGN_SUB) {
+                            eb_printf(o, "%s = rpg_safe_%s(ctx, %s, rpg_rescale(%s, %uu, %uu, %d));\n",
+                                      lhs_elem, s->u.assign.op == IBMI_IR_ASSIGN_ADD ? "add" : "sub",
+                                      lhs_elem, rel_v, rbref.field->type.scale, av->type.scale,
+                                      s->u.assign.half_adjust ? 1 : 0);
+                        } else if (s->u.assign.op == IBMI_IR_ASSIGN_MUL) {
+                            eb_printf(o, "%s = rpg_safe_mul_round(ctx, %s, %uu, %s, %uu, %uu, %d);\n",
+                                      lhs_elem, lhs_elem, av->type.scale, rel_v, rbref.field->type.scale,
+                                      av->type.scale, s->u.assign.half_adjust ? 1 : 0);
+                        } else if (s->u.assign.op == IBMI_IR_ASSIGN_DIV) {
+                            eb_printf(o, "%s = rpg_safe_div(ctx, %s, %uu, %s, %uu, %uu, %d);\n",
+                                      lhs_elem, lhs_elem, av->type.scale, rel_v, rbref.field->type.scale,
+                                      av->type.scale, s->u.assign.half_adjust ? 1 : 0);
+                        } else {
+                            eb_printf(o, "%s = rpg_rescale(%s, %uu, %uu, %d);\n",
+                                      lhs_elem, rel_v, rbref.field->type.scale, av->type.scale,
+                                      s->u.assign.half_adjust ? 1 : 0);
+                        }
                     }
                     em_indent(o, depth);
                     eb_append(o, "}\n");
@@ -3824,35 +4361,42 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                             ? (s->u.assign.move_no_pad ? "rpg_str_move_r" : "rpg_str_assign_r")
                             : "rpg_str_move_l";
                     }
-                    eb_append(o, "{ const char *arhs_ = ");
+                    eb_append(o, "{ char arhs_buf_[2048]; rpg_str_assign(arhs_buf_, sizeof(arhs_buf_), ");
                     em_emit_str_rhs(ec, &av->type, rhs, o);
-                    eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ", dim);
+                    eb_printf(o, "); for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ", dim);
                     if (s->u.assign.op == IBMI_IR_ASSIGN_ADD) {
-                        eb_printf(o, "rpg_str_assign(%s, %uu, rpg_str_cat(&ctx->sb, %s, arhs_));",
+                        eb_printf(o, "rpg_str_assign(%s, %uu, rpg_str_cat(&ctx->sb, %s, arhs_buf_));",
                                   lhs_elem, acap, lhs_elem);
                     } else {
-                        eb_printf(o, "%s(%s, %uu, arhs_);", fn, lhs_elem, acap);
+                        eb_printf(o, "%s(%s, %uu, arhs_buf_);", fn, lhs_elem, acap);
                     }
                     eb_append(o, " } }\n");
                 } else {
                     unsigned lscale = av->type.scale;
                     int ha = s->u.assign.half_adjust ? 1 : 0;
                     eb_append(o, "{ ibmi_i128_t arhs_ = ");
-                    em_emit_rescaled(ec, rhs, lscale, ha, o);
+                    if (s->u.assign.op == IBMI_IR_ASSIGN_MUL || s->u.assign.op == IBMI_IR_ASSIGN_DIV) {
+                        em_emit_expr(ec, rhs, o);
+                    } else {
+                        em_emit_rescaled(ec, rhs, lscale, ha, o);
+                    }
                     eb_printf(o, "; for (size_t ai_ = 0u; ai_ < %uu; ai_++) { ", dim);
                     if (s->u.assign.op == IBMI_IR_ASSIGN_ADD) {
                         eb_printf(o, "%s = rpg_safe_add(ctx, %s, arhs_);", lhs_elem, lhs_elem);
                     } else if (s->u.assign.op == IBMI_IR_ASSIGN_SUB) {
                         eb_printf(o, "%s = rpg_safe_sub(ctx, %s, arhs_);", lhs_elem, lhs_elem);
+                    } else if (s->u.assign.op == IBMI_IR_ASSIGN_MUL) {
+                        eb_printf(o, "%s = rpg_safe_mul_round(ctx, %s, %uu, arhs_, %uu, %uu, %d);",
+                                  lhs_elem, lhs_elem, lscale, rhs->type.scale, lscale, ha);
+                    } else if (s->u.assign.op == IBMI_IR_ASSIGN_DIV) {
+                        eb_printf(o, "%s = rpg_safe_div(ctx, %s, %uu, arhs_, %uu, %uu, %d);",
+                                  lhs_elem, lhs_elem, lscale, rhs->type.scale, lscale, ha);
                     } else {
                         eb_printf(o, "%s = arhs_;", lhs_elem);
                     }
                     eb_append(o, " } }\n");
                 }
-                if (ec->monitor_depth > 0) {
-                    em_indent(o, depth);
-                    eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
-                }
+                em_emit_err_check(ec, o, depth, s->u.assign.err_ext);
                 break;
             }
         }
@@ -3923,7 +4467,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                     if (ec->monitor_depth > 0) {
                         eb_append(o, "{ const char *mrhs_ = ");
                         em_emit_str_rhs(ec, &s->u.assign.lhs->type, s->u.assign.rhs, o);
-                        eb_printf(o, "; if (!ctx->last_error) %s(%s, %s, mrhs_); }\n",
+                        eb_printf(o, "; if (!ctx->err_raised) %s(%s, %s, mrhs_); }\n",
                                   fn, lv.data, cap_s);
                     } else {
                         eb_printf(o, "%s(%s, %s, ", fn, lv.data, cap_s);
@@ -3934,7 +4478,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                     if (ec->monitor_depth > 0) {
                         eb_append(o, "{ const char *mrhs_ = ");
                         em_emit_str_rhs(ec, &s->u.assign.lhs->type, s->u.assign.rhs, o);
-                        eb_printf(o, "; if (!ctx->last_error) rpg_str_assign(%s, %s, mrhs_); }\n",
+                        eb_printf(o, "; if (!ctx->err_raised) rpg_str_assign(%s, %s, mrhs_); }\n",
                                   lv.data, cap_s);
                     } else {
                         eb_printf(o, "rpg_str_assign(%s, %s, ", lv.data, cap_s);
@@ -3948,7 +4492,11 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                                     || s->u.assign.lhs->type.kind == IBMI_IR_TY_ZONED)
                                  ? s->u.assign.lhs->type.digits : 0u;
                 int ha = s->u.assign.half_adjust ? 1 : 0;
-                int chk = (ldigits > 0u && ldigits <= 38u);
+                const IbmiIrVar *lhsv = (s->u.assign.lhs->kind == IBMI_IR_EXPR_VAR
+                                         && s->u.assign.lhs->u.var.field[0] == '\0')
+                    ? ibmi_ir_find_var(ec->m, ec->proc, s->u.assign.lhs->u.var.name) : NULL;
+                int chk = (ldigits > 0u && ldigits <= 38u
+                           && !(lhsv != NULL && lhsv->is_file_field));
                 if (s->u.assign.op == IBMI_IR_ASSIGN_EQ) {
                     /* Direct EVAL / EVAL(H) lhs = a / b or a * b uses 256-bit helper straight to lscale */
                     if (s->u.assign.rhs->kind == IBMI_IR_EXPR_BINARY
@@ -3956,61 +4504,58 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                         const IbmiIrExpr *rl = s->u.assign.rhs->u.binary.lhs;
                         const IbmiIrExpr *rr = s->u.assign.rhs->u.binary.rhs;
                         eb_printf(o, "%s = %srpg_safe_div(ctx, ", lv.data,
-                                  chk ? "rpg_check_digits(" : "");
+                                  chk ? "rpg_check_digits_ctx(ctx, " : "");
                         em_emit_expr(ec, rl, o);
                         eb_printf(o, ", %uu, ", rl->type.scale);
                         em_emit_expr(ec, rr, o);
                         eb_printf(o, ", %uu, %uu, %d)", rr->type.scale, lscale, ha);
-                        if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                        if (chk) eb_printf(o, ", %uu)", ldigits);
                         eb_append(o, ";\n");
                     } else if (s->u.assign.rhs->kind == IBMI_IR_EXPR_BINARY
                             && s->u.assign.rhs->u.binary.op == IBMI_IR_BOP_MUL) {
                         const IbmiIrExpr *rl = s->u.assign.rhs->u.binary.lhs;
                         const IbmiIrExpr *rr = s->u.assign.rhs->u.binary.rhs;
                         eb_printf(o, "%s = %srpg_safe_mul_round(ctx, ", lv.data,
-                                  chk ? "rpg_check_digits(" : "");
+                                  chk ? "rpg_check_digits_ctx(ctx, " : "");
                         em_emit_expr(ec, rl, o);
                         eb_printf(o, ", %uu, ", rl->type.scale);
                         em_emit_expr(ec, rr, o);
                         eb_printf(o, ", %uu, %uu, %d)", rr->type.scale, lscale, ha);
-                        if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                        if (chk) eb_printf(o, ", %uu)", ldigits);
                         eb_append(o, ";\n");
                     } else {
-                        eb_printf(o, "%s = %s", lv.data, chk ? "rpg_check_digits(" : "");
+                        eb_printf(o, "%s = %s", lv.data, chk ? "rpg_check_digits_ctx(ctx, " : "");
                         em_emit_rescaled(ec, s->u.assign.rhs, lscale, ha, o);
-                        if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                        if (chk) eb_printf(o, ", %uu)", ldigits);
                         eb_append(o, ";\n");
                     }
                 } else if (s->u.assign.op == IBMI_IR_ASSIGN_ADD || s->u.assign.op == IBMI_IR_ASSIGN_SUB) {
                     eb_printf(o, "%s = %srpg_safe_%s(ctx, %s, ",
-                              lv.data, chk ? "rpg_check_digits(" : "",
+                              lv.data, chk ? "rpg_check_digits_ctx(ctx, " : "",
                               s->u.assign.op == IBMI_IR_ASSIGN_ADD ? "add" : "sub", lv.data);
                     em_emit_rescaled(ec, s->u.assign.rhs, lscale, ha, o);
                     eb_append(o, ")");
-                    if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                    if (chk) eb_printf(o, ", %uu)", ldigits);
                     eb_append(o, ";\n");
                 } else if (s->u.assign.op == IBMI_IR_ASSIGN_MUL) {
                     eb_printf(o, "%s = %srpg_safe_mul_round(ctx, %s, %uu, ",
-                              lv.data, chk ? "rpg_check_digits(" : "", lv.data, lscale);
+                              lv.data, chk ? "rpg_check_digits_ctx(ctx, " : "", lv.data, lscale);
                     em_emit_expr(ec, s->u.assign.rhs, o);
                     eb_printf(o, ", %uu, %uu, %d)", s->u.assign.rhs->type.scale, lscale, ha);
-                    if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                    if (chk) eb_printf(o, ", %uu)", ldigits);
                     eb_append(o, ";\n");
                 } else if (s->u.assign.op == IBMI_IR_ASSIGN_DIV) {
                     eb_printf(o, "%s = %srpg_safe_div(ctx, %s, %uu, ",
-                              lv.data, chk ? "rpg_check_digits(" : "", lv.data, lscale);
+                              lv.data, chk ? "rpg_check_digits_ctx(ctx, " : "", lv.data, lscale);
                     em_emit_expr(ec, s->u.assign.rhs, o);
                     eb_printf(o, ", %uu, %uu, %d)", s->u.assign.rhs->type.scale, lscale, ha);
-                    if (chk) eb_printf(o, ", %uu, &ctx->last_error, &ctx->last_status)", ldigits);
+                    if (chk) eb_printf(o, ", %uu)", ldigits);
                     eb_append(o, ";\n");
                 }
             }
             eb_free(&lv);
         }
-        if (ec->monitor_depth > 0) {
-            em_indent(o, depth);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
-        }
+        em_emit_err_check(ec, o, depth, s->u.assign.err_ext);
         break;
     }
     case IBMI_IR_STMT_IF:
@@ -4068,7 +4613,9 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             em_emit_stmt_list(ec, &s->u.select_s.other_body, depth);
         }
         break;
-    case IBMI_IR_STMT_DOW:
+    case IBMI_IR_STMT_DOW: {
+        int saved_lmd = ec->loop_mon_depth;
+        ec->loop_mon_depth = ec->monitor_depth;
         em_indent(o, depth);
         eb_append(o, "while (");
         if (ibmi_ir_type_is_string(&s->u.loop_s.cond->type)) {
@@ -4078,13 +4625,18 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         }
         eb_append(o, ") {\n");
         em_emit_stmt_list(ec, &s->u.loop_s.body, depth + 1);
+        ec->loop_mon_depth = saved_lmd;
         em_indent(o, depth);
         eb_append(o, "}\n");
         break;
-    case IBMI_IR_STMT_DOU:
+    }
+    case IBMI_IR_STMT_DOU: {
+        int saved_lmd = ec->loop_mon_depth;
+        ec->loop_mon_depth = ec->monitor_depth;
         em_indent(o, depth);
         eb_append(o, "do {\n");
         em_emit_stmt_list(ec, &s->u.loop_s.body, depth + 1);
+        ec->loop_mon_depth = saved_lmd;
         em_indent(o, depth);
         eb_append(o, "} while (!(");
         if (ibmi_ir_type_is_string(&s->u.loop_s.cond->type)) {
@@ -4094,9 +4646,12 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         }
         eb_append(o, "));\n");
         break;
+    }
     case IBMI_IR_STMT_FOR: {
         EmByteDsRef fref;
         unsigned vscale = s->u.for_s.var->type.scale;
+        int saved_lmd = ec->loop_mon_depth;
+        ec->loop_mon_depth = ec->monitor_depth;
         if (em_resolve_byte_ds(ec, s->u.for_s.var, &fref) && fref.field != NULL) {
             EmitBuf raw_b, off_b;
             eb_init(&raw_b);
@@ -4124,6 +4679,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             eb_append(o, "}\n");
             eb_free(&off_b);
             eb_free(&raw_b);
+            ec->loop_mon_depth = saved_lmd;
             break;
         }
         {
@@ -4145,15 +4701,26 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             eb_append(o, "}\n");
             eb_free(&lv);
         }
+        ec->loop_mon_depth = saved_lmd;
         break;
     }
     case IBMI_IR_STMT_LEAVE:
         em_indent(o, depth);
-        eb_append(o, "break;\n");
+        if (ec->monitor_depth > ec->loop_mon_depth) {
+            eb_printf(o, "{ ctx->mon_active -= %d; if (ctx->mon_active < 0) ctx->mon_active = 0; break; }\n",
+                      ec->monitor_depth - ec->loop_mon_depth);
+        } else {
+            eb_append(o, "break;\n");
+        }
         break;
     case IBMI_IR_STMT_ITER:
         em_indent(o, depth);
-        eb_append(o, "continue;\n");
+        if (ec->monitor_depth > ec->loop_mon_depth) {
+            eb_printf(o, "{ ctx->mon_active -= %d; if (ctx->mon_active < 0) ctx->mon_active = 0; continue; }\n",
+                      ec->monitor_depth - ec->loop_mon_depth);
+        } else {
+            eb_append(o, "continue;\n");
+        }
         break;
     case IBMI_IR_STMT_EXSR: {
         char sr_c[96];
@@ -4181,11 +4748,16 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         } else {
             em_indent(o, depth);
             eb_printf(o, "rpg_sr_MAIN_%s(ctx);\n", sr_c);
+            em_emit_err_check(ec, o, depth, 0);
         }
         break;
     }
     case IBMI_IR_STMT_LEAVESR:
         em_indent(o, depth);
+        if (ec->monitor_depth > 0) {
+            eb_printf(o, "ctx->mon_active -= %d; if (ctx->mon_active < 0) ctx->mon_active = 0; ",
+                      ec->monitor_depth);
+        }
         if (ec->inline_subr_id > 0u) {
             eb_printf(o, "goto rpg_sr_end_%u;\n", ec->inline_subr_id);
         } else {
@@ -4196,6 +4768,10 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         char lcn[96];
         em_c_ident(s->u.lbl.name, lcn, sizeof(lcn));
         em_indent(o, depth);
+        if (ec->monitor_depth > 0) {
+            eb_printf(o, "ctx->mon_active -= %d; if (ctx->mon_active < 0) ctx->mon_active = 0; ",
+                      ec->monitor_depth);
+        }
         eb_printf(o, "goto rpg_lbl_%s;\n", lcn);
         break;
     }
@@ -4237,7 +4813,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         }
         if (ec->monitor_depth > 0 && !s->u.test_op.err_ext) {
             em_indent(o, depth);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
+            eb_printf(o, "if (ctx->last_error) { ctx->err_raised = 1; goto rpg_mon_%u; }\n", ec->monitor_id);
         }
         break;
     }
@@ -4476,12 +5052,13 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
     case IBMI_IR_STMT_MONITOR: {
         unsigned mid = ++ec->tmp_seq;
         unsigned prev_id = ec->monitor_id;
+        int has_catch_all = 0;
         ec->monitor_depth++;
         ec->monitor_id = mid;
         em_indent(o, depth);
         eb_append(o, "{\n");
         em_indent(o, depth + 1);
-        eb_append(o, "ctx->last_error = 0; ctx->last_status = 0;\n");
+        eb_append(o, "ctx->last_error = 0; ctx->last_status = 0; ctx->err_raised = 0; ctx->mon_active++;\n");
         em_emit_stmt_list(ec, &s->u.monitor.try_body, depth + 1);
         ec->monitor_depth--;
         ec->monitor_id = prev_id;
@@ -4490,13 +5067,16 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         em_indent(o, depth);
         eb_printf(o, "rpg_mon_%u:\n", mid);
         em_indent(o, depth + 1);
-        eb_append(o, "if (ctx->last_error) {\n");
+        eb_append(o, "if (ctx->mon_active > 0) ctx->mon_active--;\n");
+        em_indent(o, depth + 1);
+        eb_append(o, "if (ctx->err_raised) {\n");
         em_indent(o, depth + 2);
-        eb_append(o, "int mstat_ = ctx->last_status; ctx->last_error = 0; (void)mstat_;\n");
+        eb_append(o, "int mstat_ = ctx->last_status; ctx->last_error = 0; ctx->err_raised = 0; (void)mstat_;\n");
         for (i = 0u; i < s->u.monitor.n_handlers; i++) {
             const IbmiIrOnError *h = &s->u.monitor.handlers[i];
             em_indent(o, depth + 2);
             if (h->n_codes == 0u) {
+                has_catch_all = 1;
                 eb_append(o, i == 0u ? "if (1) {\n" : "} else {\n");
             } else {
                 size_t k;
@@ -4510,8 +5090,19 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             em_emit_stmt_list(ec, &h->body, depth + 3);
         }
         if (s->u.monitor.n_handlers > 0u) {
+            if (!has_catch_all) {
+                em_indent(o, depth + 2);
+                eb_append(o, "} else {\n");
+                em_indent(o, depth + 3);
+                eb_append(o, "ctx->last_error = 1; ctx->last_status = mstat_; ctx->err_raised = 1;\n");
+                em_emit_err_check(ec, o, depth + 3, 0);
+            }
             em_indent(o, depth + 2);
             eb_append(o, "}\n");
+        } else {
+            em_indent(o, depth + 2);
+            eb_append(o, "ctx->last_error = 1; ctx->last_status = mstat_; ctx->err_raised = 1;\n");
+            em_emit_err_check(ec, o, depth + 2, 0);
         }
         em_indent(o, depth + 1);
         eb_append(o, "}\n");
@@ -4528,6 +5119,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
             eb_append(o, "(void)");
             em_emit_call_expr(ec, s->u.call.callee, s->u.call.args, s->u.call.n_args, o);
             eb_append(o, ";\n");
+            em_emit_err_check(ec, o, depth, s->u.call.err_ext);
         }
         break;
     }
@@ -4545,6 +5137,10 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         break;
     case IBMI_IR_STMT_RETURN:
         em_indent(o, depth);
+        if (ec->monitor_depth > 0) {
+            eb_printf(o, "ctx->mon_active -= %d; if (ctx->mon_active < 0) ctx->mon_active = 0; ",
+                      ec->monitor_depth);
+        }
         if (ec->in_main_subr) {
             eb_append(o, "return;\n");
         } else if (ec->proc == NULL || ec->proc->is_main) {
@@ -4557,9 +5153,30 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                 EmitBuf raw_b;
                 eb_init(&raw_b);
                 em_emit_ds_raw_ptr(ec, &rbref, &raw_b);
-                eb_printf(o, "{ size_t n_ = %uu; if (ret_cap < n_) n_ = ret_cap; memcpy(ret_buf, %s, n_); } return ret_buf;\n",
+                eb_printf(o, "{ size_t n_ = %uu; if (ret_cap < n_) n_ = ret_cap; if (ret_buf != NULL) memcpy(ret_buf, %s, n_); } return ret_buf;\n",
                           rbref.ds->byte_size, raw_b.data);
                 eb_free(&raw_b);
+            } else if (s->u.ret.expr != NULL && s->u.ret.expr->type.kind == IBMI_IR_TY_DS) {
+                const IbmiIrDs *ret_ds = ibmi_ir_find_ds(ec->m, ec->proc, ec->proc->ret_type.ds_name);
+                const IbmiIrDs *expr_ds = (s->u.ret.expr->type.ds_name[0] != '\0')
+                                        ? ibmi_ir_find_ds(ec->m, ec->proc, s->u.ret.expr->type.ds_name)
+                                        : NULL;
+                uint32_t ret_sz, src_sz;
+                if (ret_ds == NULL) ret_ds = ibmi_ir_find_ds(ec->m, NULL, ec->proc->ret_type.ds_name);
+                if (expr_ds == NULL && s->u.ret.expr->type.ds_name[0] != '\0') {
+                    expr_ds = ibmi_ir_find_ds(ec->m, NULL, s->u.ret.expr->type.ds_name);
+                }
+                ret_sz = (ret_ds != NULL && ret_ds->byte_size > 0u) ? ret_ds->byte_size
+                       : (ec->proc->ret_type.length > 0u ? ec->proc->ret_type.length : 1024u);
+                src_sz = (expr_ds != NULL && expr_ds->byte_size > 0u) ? expr_ds->byte_size
+                       : (s->u.ret.expr->type.length > 0u ? s->u.ret.expr->type.length : ret_sz);
+                eb_printf(o, "{ const char *rsrc_ = ");
+                em_emit_expr(ec, s->u.ret.expr, o);
+                eb_printf(o, "; size_t rn_ = %uu, sn_ = %uu; if (ret_cap < rn_) rn_ = ret_cap; "
+                             "if (sn_ > rn_) sn_ = rn_; if (ret_buf != NULL) { "
+                             "if (rsrc_ != NULL && sn_ > 0u) memcpy(ret_buf, rsrc_, sn_); "
+                             "if (rn_ > sn_) memset(ret_buf + sn_, 0x40, rn_ - sn_); } } return ret_buf;\n",
+                          ret_sz, src_sz);
             } else {
                 eb_append(o, "rpg_str_assign(ret_buf, ret_cap, ");
                 if (s->u.ret.expr != NULL) em_emit_expr(ec, s->u.ret.expr, o);
@@ -4769,13 +5386,23 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                 const IbmiIrVar *lv = em_find_local_var(ec->proc, v->name);
                 em_c_ident(v->name, cn, sizeof(cn));
                 em_indent(o, depth);
-                if (lv != NULL && lv->is_param && !lv->is_const && !lv->is_value) {
-                    if (em_is_str_or_ds(&v->type)) {
-                        eb_printf(o, "memset(p_%s, 0, p_%s_cap);\n", cn, cn);
-                    } else if (v->dim > 0u) {
-                        eb_printf(o, "memset(p_%s, 0, (size_t)%uu * sizeof(ibmi_i128_t));\n", cn, v->dim);
+                if (lv != NULL && lv->is_param) {
+                    if (lv->is_value) {
+                        if (v->dim > 0u || ibmi_ir_type_is_string(&v->type)) {
+                            eb_printf(o, "memset(lv_%s, 0, sizeof(lv_%s));\n", cn, cn);
+                        } else {
+                            eb_printf(o, "p_%s = 0LL;\n", cn);
+                        }
+                    } else if (!lv->is_const) {
+                        if (em_is_str_or_ds(&v->type)) {
+                            eb_printf(o, "memset(p_%s, 0, p_%s_cap);\n", cn, cn);
+                        } else if (v->dim > 0u) {
+                            eb_printf(o, "memset(p_%s, 0, (size_t)%uu * sizeof(ibmi_i128_t));\n", cn, v->dim);
+                        } else {
+                            eb_printf(o, "(*p_%s) = 0LL;\n", cn);
+                        }
                     } else {
-                        eb_printf(o, "(*p_%s) = 0LL;\n", cn);
+                        eb_append(o, "(void)0;\n");
                     }
                 } else if (v->dim > 0u || ibmi_ir_type_is_string(&v->type)) {
                     eb_printf(o, "memset(%s%s, 0, sizeof(%s%s));\n",
@@ -4859,7 +5486,7 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
                   is_rolbk ? "rolbk" : "commit");
         if (ec->monitor_depth > 0 && !s->u.cmt.err_ext) {
             em_indent(o, depth);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
+            eb_printf(o, "if (ctx->last_error) { ctx->err_raised = 1; goto rpg_mon_%u; }\n", ec->monitor_id);
         }
         break;
     }
@@ -4882,12 +5509,11 @@ static void em_emit_stmt(EmitCtx *ec, const IbmiIrStmt *s, int depth)
         eb_append_cstr(o, mt);
         eb_append(o, ", \"*EXT\", 0, (const uint8_t *)sm_, (uint32_t)strlen(sm_), NULL); ");
         if (em_eq_ci(mt, "*ESCAPE")) {
-            eb_append(o, "ctx->last_error = 1; ctx->last_status = 9999; ");
+            eb_append(o, "ctx->last_error = 1; ctx->last_status = 9999; ctx->err_raised = 1; ");
         }
         eb_append(o, "}\n");
-        if (em_eq_ci(mt, "*ESCAPE") && ec->monitor_depth > 0) {
-            em_indent(o, depth);
-            eb_printf(o, "if (ctx->last_error) goto rpg_mon_%u;\n", ec->monitor_id);
+        if (em_eq_ci(mt, "*ESCAPE")) {
+            em_emit_err_check(ec, o, depth, 0);
         }
         break;
     }
@@ -4928,28 +5554,61 @@ static void em_emit_preamble(EmitBuf *o)
         "typedef struct {\n"
         "    char slots[128][RPG_SBUF_CAP];\n"
         "    unsigned idx;\n"
+        "    char *big_slots[64];\n"
+        "    size_t big_caps[64];\n"
+        "    unsigned big_idx;\n"
         "} RpgStrPool;\n\n"
         "static char *rpg_sbuf_next(RpgStrPool *p) {\n"
         "    char *s = p->slots[p->idx++ & 127u];\n"
         "    s[0] = '\\0';\n"
         "    return s;\n"
         "}\n"
+        "static char *rpg_sbuf_alloc(RpgStrPool *p, size_t need_cap) {\n"
+        "    unsigned sl;\n"
+        "    if (need_cap <= RPG_SBUF_CAP) {\n"
+        "        char *s = rpg_sbuf_next(p);\n"
+        "        memset(s, 0, need_cap);\n"
+        "        return s;\n"
+        "    }\n"
+        "    sl = p->big_idx++ & 63u;\n"
+        "    if (p->big_caps[sl] < need_cap) {\n"
+        "        char *nb = (char *)realloc(p->big_slots[sl], need_cap);\n"
+        "        if (nb == NULL) return NULL;\n"
+        "        p->big_slots[sl] = nb;\n"
+        "        p->big_caps[sl] = need_cap;\n"
+        "    }\n"
+        "    memset(p->big_slots[sl], 0, need_cap);\n"
+        "    return p->big_slots[sl];\n"
+        "}\n"
+        "static void rpg_sbuf_free(RpgStrPool *p) {\n"
+        "    size_t i;\n"
+        "    if (p == NULL) return;\n"
+        "    for (i = 0u; i < 64u; i++) {\n"
+        "        free(p->big_slots[i]);\n"
+        "        p->big_slots[i] = NULL;\n"
+        "        p->big_caps[i] = 0u;\n"
+        "    }\n"
+        "    p->big_idx = 0u;\n"
+        "}\n"
         "static const char *rpg_ds_get_str_tmp(RpgStrPool *p, const uint8_t *raw,\n"
         "                                      size_t raw_len, size_t off, size_t flen) {\n"
-        "    char *b = rpg_sbuf_next(p);\n"
-        "    ibmi_rt_ds_get_char(raw, raw_len, off, flen, b, RPG_SBUF_CAP);\n"
+        "    size_t need = flen + 1u;\n"
+        "    char *b = rpg_sbuf_alloc(p, need);\n"
+        "    ibmi_rt_ds_get_char(raw, raw_len, off, flen, b, need > RPG_SBUF_CAP ? need : RPG_SBUF_CAP);\n"
         "    return b;\n"
         "}\n"
         "static const char *rpg_ds_get_vchar_tmp(RpgStrPool *p, const uint8_t *raw,\n"
         "                                        size_t raw_len, size_t off, size_t max_len) {\n"
-        "    char *b = rpg_sbuf_next(p);\n"
-        "    ibmi_rt_ds_get_varchar(raw, raw_len, off, max_len, b, RPG_SBUF_CAP);\n"
+        "    size_t need = max_len + 1u;\n"
+        "    char *b = rpg_sbuf_alloc(p, need);\n"
+        "    ibmi_rt_ds_get_varchar(raw, raw_len, off, max_len, b, need > RPG_SBUF_CAP ? need : RPG_SBUF_CAP);\n"
         "    return b;\n"
         "}\n"
         "static const char *rpg_ds_to_str_tmp(RpgStrPool *p, const uint8_t *raw,\n"
         "                                     size_t raw_len) {\n"
-        "    char *b = rpg_sbuf_next(p);\n"
-        "    ibmi_rt_ds_to_str(raw, raw_len, b, RPG_SBUF_CAP);\n"
+        "    size_t need = raw_len + 1u;\n"
+        "    char *b = rpg_sbuf_alloc(p, need);\n"
+        "    ibmi_rt_ds_to_str(raw, raw_len, b, need > RPG_SBUF_CAP ? need : RPG_SBUF_CAP);\n"
         "    return b;\n"
         "}\n"
         "static size_t rpg_arr_idx(ibmi_i128_t idx1, uint32_t dim) {\n"
@@ -5227,11 +5886,12 @@ static void em_emit_preamble(EmitBuf *o)
         "    char *b = rpg_sbuf_next(p); char ts[27];\n"
         "    (void)ibmi_rt_timestamp_now(job, ts); rpg_str_assign(b, RPG_SBUF_CAP, ts); return b;\n"
         "}\n"
-        "static const char *rpg_date_cvt(RpgStrPool *p, const char *s, const char *ff, const char *tf, int *eo, int *so) {\n"
+        "static const char *rpg_date_cvt(RpgStrPool *p, const char *s, const char *ff, const char *tf, int *eo, int *so, int *ero) {\n"
         "    char *b = rpg_sbuf_next(p);\n"
         "    if (ibmi_rt_date_convert(s ? s : \"\", ff, tf, b, RPG_SBUF_CAP) != 0) {\n"
         "        if (eo != NULL) *eo = 1;\n"
         "        if (so != NULL) *so = 112;\n"
+        "        if (ero != NULL) *ero = 1;\n"
         "    }\n"
         "    return b;\n"
         "}\n"
@@ -5347,7 +6007,7 @@ static void em_emit_preamble(EmitBuf *o)
         "}\n"
         "static ibmi_i128_t rpg_udate(const IbmiJob *job, int is_8digit) {\n"
         "    char d[11]; int y = 1970, mo = 1, dd = 1;\n"
-        "    (void)ibmi_rt_date_now(job, d);\n"
+        "    (void)ibmi_rt_job_date(job, d);\n"
         "    (void)sscanf(d, \"%d-%d-%d\", &y, &mo, &dd);\n"
         "    if (is_8digit) return (ibmi_i128_t)((int64_t)mo * 1000000LL + (int64_t)dd * 10000LL + (int64_t)y);\n"
         "    return (ibmi_i128_t)((int64_t)mo * 10000LL + (int64_t)dd * 100LL + (int64_t)(y % 100));\n"
@@ -5409,39 +6069,6 @@ static void em_emit_preamble(EmitBuf *o)
         "        idx++;\n"
         "    }\n"
         "    if (out_len != NULL) *out_len = idx;\n"
-        "}\n"
-        "static ibmi_i128_t rpg_lookup_str(const char *needle, const char *arr_base, size_t stride,\n"
-        "                                  size_t max_elems, ibmi_i128_t start_pos, ibmi_i128_t count) {\n"
-        "    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;\n"
-        "    size_t lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;\n"
-        "    size_t i;\n"
-        "    for (i = sp; i < lim; i++) {\n"
-        "        if (rpg_str_cmp(arr_base + i * stride, needle ? needle : \"\") == 0) return (ibmi_i128_t)(i + 1u);\n"
-        "    }\n"
-        "    return 0;\n"
-        "}\n"
-        "static ibmi_i128_t rpg_lookup_raw_str(const char *needle, const char *arr_base, size_t elem_len,\n"
-        "                                      size_t max_elems, ibmi_i128_t start_pos, ibmi_i128_t count) {\n"
-        "    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;\n"
-        "    size_t lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;\n"
-        "    size_t i;\n"
-        "    char tmp[256];\n"
-        "    for (i = sp; i < lim; i++) {\n"
-        "        size_t n = elem_len < sizeof(tmp) - 1u ? elem_len : sizeof(tmp) - 1u;\n"
-        "        memcpy(tmp, arr_base + i * elem_len, n); tmp[n] = '\\0';\n"
-        "        if (rpg_str_cmp(tmp, needle ? needle : \"\") == 0) return (ibmi_i128_t)(i + 1u);\n"
-        "    }\n"
-        "    return 0;\n"
-        "}\n"
-        "static ibmi_i128_t rpg_lookup_num(ibmi_i128_t needle, const ibmi_i128_t *arr,\n"
-        "                                  size_t max_elems, ibmi_i128_t start_pos, ibmi_i128_t count) {\n"
-        "    size_t sp = (start_pos > 1) ? (size_t)(start_pos - 1) : 0u;\n"
-        "    size_t lim = (count > 0 && sp + (size_t)count < max_elems) ? sp + (size_t)count : max_elems;\n"
-        "    size_t i;\n"
-        "    for (i = sp; i < lim; i++) {\n"
-        "        if (arr[i] == needle) return (ibmi_i128_t)(i + 1u);\n"
-        "    }\n"
-        "    return 0;\n"
         "}\n\n");
 }
 
@@ -5537,6 +6164,9 @@ static void em_emit_proc_sig(EmitBuf *o, const IbmiIrProc *pr, int is_exported_w
         if (em_is_str_or_ds(&v->type)) {
             if (v->is_const || v->is_value) eb_printf(o, ", const char *p_%s", vn);
             else eb_printf(o, ", char *p_%s, size_t p_%s_cap", vn, vn);
+        } else if (v->dim > 0u) {
+            if (v->is_const || v->is_value) eb_printf(o, ", const ibmi_i128_t *p_%s", vn);
+            else eb_printf(o, ", ibmi_i128_t *p_%s", vn);
         } else {
             if (v->is_const || v->is_value) eb_printf(o, ", ibmi_i128_t p_%s", vn);
             else eb_printf(o, ", ibmi_i128_t *p_%s", vn);
@@ -5566,6 +6196,9 @@ static void em_emit_extern_proto(EmitBuf *o, const IbmiIrProto *pr)
         if (em_is_str_or_ds(&pp->type)) {
             if (pp->is_const || pp->is_value) eb_printf(o, ", const char *p%zu", i);
             else eb_printf(o, ", char *p%zu, size_t p%zu_cap", i, i);
+        } else if (pp->dim > 0u) {
+            if (pp->is_const || pp->is_value) eb_printf(o, ", const ibmi_i128_t *p%zu", i);
+            else eb_printf(o, ", ibmi_i128_t *p%zu", i);
         } else {
             if (pp->is_const || pp->is_value) eb_printf(o, ", ibmi_i128_t p%zu", i);
             else eb_printf(o, ", ibmi_i128_t *p%zu", i);
@@ -5950,6 +6583,9 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                   "    int last_equal;\n"
                   "    int last_error;\n"
                   "    int last_status;\n"
+                  "    int mon_active;\n"
+                  "    int err_raised;\n"
+                  "    int unhandled_err;\n"
                   "    size_t n_parms;\n"
                   "    ibmi_i128_t dummy_i64;\n"
                   "    char ds_arg_buf[4][2048];\n"
@@ -5998,38 +6634,44 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
 
     /* Safe 128-bit add/sub/neg/abs/mul/divide/rem helpers (zero signed overflow UB) */
     eb_append(&o,
+        "static inline ibmi_i128_t rpg_check_digits_ctx(RpgModCtx *ctx, ibmi_i128_t v, unsigned digits) {\n"
+        "    int pe = 0, ps = 0;\n"
+        "    ibmi_i128_t r = rpg_check_digits(v, digits, &pe, &ps);\n"
+        "    if (pe) { ctx->last_error = 1; ctx->last_status = ps; ctx->err_raised = 1; }\n"
+        "    return r;\n"
+        "}\n"
         "static inline ibmi_i128_t rpg_safe_add(RpgModCtx *ctx, ibmi_i128_t a, ibmi_i128_t b) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_add(a, b, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_safe_sub(RpgModCtx *ctx, ibmi_i128_t a, ibmi_i128_t b) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_sub(a, b, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_safe_neg(RpgModCtx *ctx, ibmi_i128_t a) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_neg(a, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_safe_abs(RpgModCtx *ctx, ibmi_i128_t a) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_abs(a, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_safe_mul(RpgModCtx *ctx, ibmi_i128_t a, ibmi_i128_t b) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_mul(a, b, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
@@ -6037,7 +6679,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
         "ibmi_i128_t b, unsigned bs, unsigned os, int ha) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    if (ibmi_rt_dec128_mul_div_round(a, as, b, bs, (ibmi_i128_t)1, 0u, os, ha, &out) != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
@@ -6049,22 +6691,22 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
         "ibmi_i128_t b, unsigned bs, unsigned os, int ha) {\n"
         "    ibmi_i128_t out = 0;\n"
         "    int rc;\n"
-        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; return 0; }\n"
+        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; ctx->err_raised = 1; return 0; }\n"
         "    rc = ibmi_rt_dec128_mul_div_round(a, as, (ibmi_i128_t)1, 0u, b, bs, os, ha, &out);\n"
         "    if (rc != IBMI_DEC_OK) {\n"
-        "        ctx->last_error = 1; ctx->last_status = (rc == IBMI_DEC_ERR_DIVZERO) ? 102 : 103; return 0;\n"
+        "        ctx->last_error = 1; ctx->last_status = (rc == IBMI_DEC_ERR_DIVZERO) ? 102 : 103; ctx->err_raised = 1; return 0;\n"
         "    }\n"
         "    return out;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_idiv(RpgModCtx *ctx, ibmi_i128_t a, ibmi_i128_t b) {\n"
         "    const ibmi_i128_t i128_min = (ibmi_i128_t)((ibmi_u128_t)1u << 127);\n"
-        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; return 0; }\n"
-        "    if (a == i128_min && b == (ibmi_i128_t)-1) { ctx->last_error = 1; ctx->last_status = 103; return 0; }\n"
+        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; ctx->err_raised = 1; return 0; }\n"
+        "    if (a == i128_min && b == (ibmi_i128_t)-1) { ctx->last_error = 1; ctx->last_status = 103; ctx->err_raised = 1; return 0; }\n"
         "    return a / b;\n"
         "}\n"
         "static inline ibmi_i128_t rpg_rem(RpgModCtx *ctx, ibmi_i128_t a, ibmi_i128_t b) {\n"
         "    const ibmi_i128_t i128_min = (ibmi_i128_t)((ibmi_u128_t)1u << 127);\n"
-        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; return 0; }\n"
+        "    if (b == 0) { ctx->last_error = 1; ctx->last_status = 102; ctx->err_raised = 1; return 0; }\n"
         "    if (a == i128_min && b == (ibmi_i128_t)-1) { return 0; }\n"
         "    return a % b;\n"
         "}\n\n");
@@ -6075,7 +6717,11 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
         em_build_mod_key(m, mod_key, sizeof(mod_key));
         eb_append(&o, "static const char IBMI_MOD_KEY[] = ");
         eb_append_cstr(&o, mod_key);
-        eb_append(&o, ";\n\n");
+        eb_append(&o, ";\n"
+                      "static const char *rpg_mod_key(char *buf, size_t cap) {\n"
+                      "    snprintf(buf, cap, \"%.64s@%p\", IBMI_MOD_KEY, (const void *)IBMI_MOD_KEY);\n"
+                      "    return buf;\n"
+                      "}\n\n");
     }
 
     /* 3. Context init / open / free helpers */
@@ -6097,8 +6743,8 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                   "    memset(ctx->inds, '0', 99u);\n"
                   "    memset(ctx->ka_ky, '0', 24u);\n"
                   "    memset(ctx->of_inds, '0', 8u);\n"
-                  "    (void)IBMI_MOD_KEY; (void)rpg_mod_ctx_dtor;\n"
-                  "    (void)rpg_sbuf_next; (void)rpg_arr_idx; (void)rpg_ind_idx;\n"
+                  "    (void)IBMI_MOD_KEY; (void)rpg_mod_key; (void)rpg_mod_ctx_dtor;\n"
+                  "    (void)rpg_sbuf_next; (void)rpg_sbuf_alloc; (void)rpg_sbuf_free; (void)rpg_arr_idx; (void)rpg_ind_idx;\n"
                   "    (void)rpg_ds_get_str_tmp; (void)rpg_ds_get_vchar_tmp; (void)rpg_ds_to_str_tmp;\n"
                   "    (void)rpg_abs; (void)rpg_rescale; (void)rpg_parse_dec; (void)rpg_parse_dec_h;\n"
                   "    (void)rpg_fmt_num; (void)rpg_fmt_char_num; (void)rpg_fmt_zdigits; (void)rpg_trim; (void)rpg_triml;\n"
@@ -6110,8 +6756,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                   "    (void)rpg_date_cvt; (void)rpg_date_add_days;\n"
                   "    (void)rpg_date_add_months; (void)rpg_date_add_years;\n"
                   "    (void)rpg_date_diff; (void)rpg_test_dtz; (void)rpg_udate; (void)rpg_time_num; (void)rpg_scanrpl; (void)rpg_split_arr;\n"
-                  "    (void)rpg_lookup_str; (void)rpg_lookup_raw_str; (void)rpg_lookup_num;\n"
-                  "    (void)rpg_safe_div; (void)rpg_safe_mul_scale; (void)rpg_idiv; (void)rpg_rem;\n");
+                  "    (void)rpg_check_digits_ctx; (void)rpg_safe_div; (void)rpg_safe_mul_scale; (void)rpg_idiv; (void)rpg_rem;\n");
     for (i = 0u; i < m->n_files; i++) {
         char fcn[96];
         em_c_ident(m->files[i].name, fcn, sizeof(fcn));
@@ -6324,7 +6969,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
     if (m->uses_sql) {
         eb_append(&o, "    ibmi_rt_sql_free(&ctx->sql);\n");
     }
-    eb_append(&o, "}\n\n");
+    eb_append(&o, "    rpg_sbuf_free(&ctx->sb);\n}\n\n");
 
     /* 4. File / DSPF sync helpers */
     em_emit_file_sync_helpers(&o, m);
@@ -6354,13 +6999,24 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
     /* 7. Main subroutines */
     for (i = 0u; i < m->n_main_subrs; i++) {
         char srn[96];
+        EmitBuf sr_decls, sr_body;
+        eb_init(&sr_decls);
+        eb_init(&sr_body);
         em_c_ident(m->main_subrs[i].name, srn, sizeof(srn));
         ec.proc = NULL;
         ec.in_main_subr = 1;
-        eb_printf(&o, "static inline void rpg_sr_MAIN_%s(RpgModCtx *ctx) {\n    (void)ctx;\n", srn);
+        ec.out = &sr_body;
+        ec.proc_decls = &sr_decls;
         em_emit_stmt_list(&ec, &m->main_subrs[i].body, 1);
-        eb_append(&o, "}\n\n");
+        ec.out = &o;
+        ec.proc_decls = NULL;
         ec.in_main_subr = 0;
+        eb_printf(&o, "static inline void rpg_sr_MAIN_%s(RpgModCtx *ctx) {\n    (void)ctx;\n", srn);
+        if (sr_decls.len > 0u) eb_append_n(&o, sr_decls.data, sr_decls.len);
+        if (sr_body.len > 0u) eb_append_n(&o, sr_body.data, sr_body.len);
+        eb_append(&o, "}\n\n");
+        eb_free(&sr_decls);
+        eb_free(&sr_body);
     }
 
     /* 8. Procedures (internal implementation + optional EXPORT wrapper) */
@@ -6373,7 +7029,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
 
         em_emit_proc_sig(&o, pr, 0);
         eb_append(&o, " {\n    (void)ctx;\n");
-        if (ibmi_ir_type_is_string(&pr->ret_type)) {
+        if (em_is_str_or_ds(&pr->ret_type)) {
             eb_append(&o, "    (void)ret_buf; (void)ret_cap;\n");
         }
         /* Suppress unused-param warnings */
@@ -6389,6 +7045,15 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 unsigned cap = v->type.length > 0u ? v->type.length + 1u : 256u;
                 eb_printf(&o, "    char lv_%s[%u]; rpg_str_assign(lv_%s, sizeof(lv_%s), p_%s ? p_%s : \"\"); (void)lv_%s;\n",
                           vn, cap, vn, vn, vn, vn, vn);
+            } else if (v->is_value && v->dim > 0u && ibmi_ir_type_is_string(&v->type)) {
+                unsigned cap = v->type.length > 0u ? v->type.length + 1u : 256u;
+                eb_printf(&o, "    char lv_%s[%u][%u]; memset(lv_%s, 0, sizeof(lv_%s)); "
+                              "if (p_%s != NULL) memcpy(lv_%s, p_%s, sizeof(lv_%s)); (void)lv_%s;\n",
+                          vn, v->dim, cap, vn, vn, vn, vn, vn, vn, vn);
+            } else if (v->is_value && v->dim > 0u && !em_is_str_or_ds(&v->type)) {
+                eb_printf(&o, "    ibmi_i128_t lv_%s[%u]; memset(lv_%s, 0, sizeof(lv_%s)); "
+                              "if (p_%s != NULL) memcpy(lv_%s, p_%s, sizeof(lv_%s)); (void)lv_%s;\n",
+                          vn, v->dim, vn, vn, vn, vn, vn, vn, vn);
             }
         }
         /* Local DSs */
@@ -6452,9 +7117,22 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 eb_printf(&o, "    size_t l_alen_%s = 0u; (void)l_alen_%s;\n", vn, vn);
             }
         }
-        em_emit_stmt_list(&ec, &pr->body, 1);
+        {
+            EmitBuf p_decls, p_body;
+            eb_init(&p_decls);
+            eb_init(&p_body);
+            ec.out = &p_body;
+            ec.proc_decls = &p_decls;
+            em_emit_stmt_list(&ec, &pr->body, 1);
+            ec.out = &o;
+            ec.proc_decls = NULL;
+            if (p_decls.len > 0u) eb_append_n(&o, p_decls.data, p_decls.len);
+            if (p_body.len > 0u) eb_append_n(&o, p_body.data, p_body.len);
+            eb_free(&p_decls);
+            eb_free(&p_body);
+        }
         if (pr->ret_type.kind != IBMI_IR_TY_VOID) {
-            if (ibmi_ir_type_is_string(&pr->ret_type)) {
+            if (em_is_str_or_ds(&pr->ret_type)) {
                 eb_append(&o, "    rpg_str_assign(ret_buf, ret_cap, \"\"); return ret_buf;\n");
             } else {
                 eb_append(&o, "    return 0LL;\n");
@@ -6469,6 +7147,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             em_emit_proc_sig(&o, pr, 1);
             eb_append(&o, " {\n"
                           "    char err_[256];\n"
+                          "    char mkey_[96];\n"
                           "    uint32_t prev_ag_ = 0u;\n"
                           "    int created_new_ = 0;\n"
                           "    int is_new_mod_ = 0;\n"
@@ -6485,7 +7164,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 eb_append(&o, "    if (ag_ == NULL) return 0LL;\n");
             }
             eb_append(&o, "    ctx_ = (RpgModCtx *)ibmi_job_actgrp_get_or_create_mod("
-                          "job, ag_->id, IBMI_MOD_KEY, sizeof(RpgModCtx), "
+                          "job, ag_->id, rpg_mod_key(mkey_, sizeof(mkey_)), sizeof(RpgModCtx), "
                           "rpg_mod_ctx_dtor, &is_new_mod_, err_, sizeof(err_));\n");
             if (pr->ret_type.kind == IBMI_IR_TY_VOID) {
                 eb_append(&o, "    if (ctx_ == NULL) { ibmi_job_leave_actgrp(job, ag_->id, prev_ag_, created_new_); return; }\n");
@@ -6500,7 +7179,9 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                           "    } else {\n"
                           "        ctx_->job = job;\n"
                           "        ctx_->sb.idx = 0u;\n"
-                          "    }\n");
+                          "    }\n"
+                          "    ctx_->err_raised = 0; ctx_->unhandled_err = 0; ctx_->mon_active = 0;\n"
+                          "    if (job != NULL) job->last_unhandled_err = 0;\n");
             if (pr->ret_type.kind == IBMI_IR_TY_VOID) {
                 eb_printf(&o, "    rpg_impl_%s(ctx_", pcn);
             } else if (ret_str) {
@@ -6521,6 +7202,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             }
             if (ret_str) eb_append(&o, ", ret_buf, ret_cap");
             eb_append(&o, ");\n"
+                          "    if (ctx_->unhandled_err != 0 && job != NULL) job->last_unhandled_err = ctx_->unhandled_err;\n"
                           "    ibmi_job_leave_actgrp(job, ag_->id, prev_ag_, created_new_);\n");
             if (pr->ret_type.kind != IBMI_IR_TY_VOID) eb_append(&o, "    return r_;\n");
             eb_append(&o, "}\n\n");
@@ -6537,12 +7219,15 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
         eb_append(&o,
             "int ibmi_pgm_main(IbmiJob *job, IbmiCallArg *args, size_t n_args,\n"
             "                  char *err, size_t err_size) {\n"
+            "    char mkey_[96];\n"
             "    uint32_t prev_ag = 0u;\n"
             "    int created_new = 0;\n"
             "    int is_new_mod = 0;\n"
+            "    int uerr_ = 0;\n"
             "    IbmiActGrp *ag;\n"
             "    RpgModCtx *ctx;\n"
             "    (void)args; (void)n_args; (void)err; (void)err_size;\n"
+            "    (void)rpg_mod_key(mkey_, sizeof(mkey_));\n"
             "    ag = ibmi_job_enter_actgrp(job, ");
         eb_append_cstr(&o, actgrp_spec);
         eb_append(&o,
@@ -6551,7 +7236,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             "        return -1;\n"
             "    }\n"
             "    ctx = (RpgModCtx *)ibmi_job_actgrp_get_or_create_mod(\n"
-            "        job, ag->id, IBMI_MOD_KEY, sizeof(RpgModCtx),\n"
+            "        job, ag->id, mkey_, sizeof(RpgModCtx),\n"
             "        rpg_mod_ctx_dtor, &is_new_mod, err, err_size);\n"
             "    if (ctx == NULL) {\n"
             "        ibmi_job_leave_actgrp(job, ag->id, prev_ag, created_new);\n"
@@ -6560,7 +7245,7 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             "    if (is_new_mod) {\n"
             "        rpg_ctx_init(ctx, job);\n"
             "        if (rpg_open_auto_files(ctx, err, err_size) != 0) {\n"
-            "            (void)ibmi_job_actgrp_destroy_mod(job, ag->id, IBMI_MOD_KEY);\n"
+            "            (void)ibmi_job_actgrp_destroy_mod(job, ag->id, mkey_);\n"
             "            ibmi_job_leave_actgrp(job, ag->id, prev_ag, created_new);\n"
             "            return -1;\n"
             "        }\n"
@@ -6569,6 +7254,8 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             "        ctx->sb.idx = 0u;\n"
             "        ctx->inlr = 0;\n"
             "    }\n"
+            "    ctx->err_raised = 0; ctx->unhandled_err = 0; ctx->mon_active = 0;\n"
+            "    if (job != NULL) job->last_unhandled_err = 0;\n"
             "    ctx->n_parms = n_args;\n");
 
         /* Marshal IN parameters from IbmiCallArg[] */
@@ -6714,13 +7401,15 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             eb_append(&o, "    }\n");
         }
 
-        /* Auto-invoke *INZSR before main body (IBM i RPGLE cycle) */
-        for (i = 0u; i < m->n_main_subrs; i++) {
-            if (em_eq_ci(m->main_subrs[i].name, "*INZSR")) {
-                char srn[96];
-                em_c_ident(m->main_subrs[i].name, srn, sizeof(srn));
-                eb_printf(&o, "    rpg_sr_MAIN_%s(ctx);\n", srn);
-                break;
+        /* Auto-invoke *INZSR once per activation on cycle-main modules (never linear MAIN) */
+        if (m->ctl_opt.main_proc[0] == '\0') {
+            for (i = 0u; i < m->n_main_subrs; i++) {
+                if (em_eq_ci(m->main_subrs[i].name, "*INZSR")) {
+                    char srn[96];
+                    em_c_ident(m->main_subrs[i].name, srn, sizeof(srn));
+                    eb_printf(&o, "    if (is_new_mod) { rpg_sr_MAIN_%s(ctx); if (ctx->err_raised) { if (ctx->mon_active == 0) ctx->unhandled_err = ctx->last_status ? ctx->last_status : 9999; goto rpg_exit; } }\n", srn);
+                    break;
+                }
             }
         }
 
@@ -6735,7 +7424,62 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 for (pj = 0u, pidx = 0u; pj < mp->n_vars; pj++) {
                     const IbmiIrVar *pv = &mp->vars[pj];
                     if (!pv->is_param) continue;
-                    if (em_is_str_or_ds(&pv->type)) {
+                    if (pv->dim > 0u && pv->type.kind != IBMI_IR_TY_DS) {
+                        if (ibmi_ir_type_is_string(&pv->type)) {
+                            unsigned clen = pv->type.length > 0u ? pv->type.length : 1u;
+                            unsigned ccap = clen + 1u;
+                            eb_printf(&o, "        char mp_s_%zu[%u][%u]; memset(mp_s_%zu, 0, sizeof(mp_s_%zu));\n",
+                                      pidx, pv->dim, ccap, pidx, pidx);
+                            eb_printf(&o,
+                                "        if (n_args > %zuu && args[%zu].ptr != NULL "
+                                "&& (args[%zu].flags == 0u || (args[%zu].flags & IBMI_ARG_IN))) {\n"
+                                "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                "                memcpy(mp_s_%zu[ai_], (const char *)args[%zu].ptr + ai_ * %uu, %uu);\n"
+                                "                mp_s_%zu[ai_][%uu] = '\\0';\n"
+                                "            }\n"
+                                "        }\n",
+                                pidx, pidx, pidx, pidx, pv->dim, clen, pidx,
+                                pidx, pidx, clen, clen, pidx, clen);
+                        } else {
+                            eb_printf(&o, "        ibmi_i128_t mp_n_%zu[%u]; memset(mp_n_%zu, 0, sizeof(mp_n_%zu));\n",
+                                      pidx, pv->dim, pidx, pidx);
+                            eb_printf(&o,
+                                "        if (n_args > %zuu && args[%zu].ptr != NULL "
+                                "&& (args[%zu].flags == 0u || (args[%zu].flags & IBMI_ARG_IN))) {\n",
+                                pidx, pidx, pidx, pidx);
+                            if (pv->type.kind == IBMI_IR_TY_PACKED) {
+                                int plen = ibmi_dec_packed_length(pv->type.digits);
+                                if (plen < 1) plen = 4;
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %du <= args[%zu].size; ai_++) {\n"
+                                    "                (void)ibmi_rt_packed_decode128((const uint8_t *)args[%zu].ptr + ai_ * %du, %du, %uu, &mp_n_%zu[ai_]);\n"
+                                    "            }\n",
+                                    pv->dim, plen, pidx, pidx, plen, plen, pv->type.digits, pidx);
+                            } else if (pv->type.kind == IBMI_IR_TY_ZONED) {
+                                unsigned zlen = pv->type.digits > 0u ? pv->type.digits : 5u;
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                    "                (void)ibmi_rt_zoned_decode128((const uint8_t *)args[%zu].ptr + ai_ * %uu, %uu, &mp_n_%zu[ai_]);\n"
+                                    "            }\n",
+                                    pv->dim, zlen, pidx, pidx, zlen, zlen, pidx);
+                            } else if (pv->type.kind == IBMI_IR_TY_INT) {
+                                unsigned esz = pv->type.digits <= 5u ? 2u : (pv->type.digits <= 10u ? 4u : 8u);
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                    "                int%u_t t_; memcpy(&t_, (const uint8_t *)args[%zu].ptr + ai_ * %uu, %uu); mp_n_%zu[ai_] = (ibmi_i128_t)t_;\n"
+                                    "            }\n",
+                                    pv->dim, esz, pidx, esz * 8u, pidx, esz, esz, pidx);
+                            } else if (pv->type.kind == IBMI_IR_TY_IND) {
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && ai_ < args[%zu].size; ai_++) {\n"
+                                    "                unsigned char b_ = ((const unsigned char *)args[%zu].ptr)[ai_];\n"
+                                    "                mp_n_%zu[ai_] = (b_ == '1' || b_ == 1u || b_ == 0xF1u) ? 1LL : 0LL;\n"
+                                    "            }\n",
+                                    pv->dim, pidx, pidx, pidx);
+                            }
+                            eb_append(&o, "        }\n");
+                        }
+                    } else if (em_is_str_or_ds(&pv->type)) {
                         size_t ds_bytes = pv->type.length > 0u ? (size_t)pv->type.length : 1u;
                         size_t cap;
                         if (pv->type.kind == IBMI_IR_TY_DS) {
@@ -6804,7 +7548,14 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 for (pj = 0u, pidx = 0u; pj < mp->n_vars; pj++) {
                     const IbmiIrVar *pv = &mp->vars[pj];
                     if (!pv->is_param) continue;
-                    if (em_is_str_or_ds(&pv->type)) {
+                    if (pv->dim > 0u && pv->type.kind != IBMI_IR_TY_DS) {
+                        if (ibmi_ir_type_is_string(&pv->type)) {
+                            if (pv->is_const || pv->is_value) eb_printf(&o, ", (const char *)mp_s_%zu", pidx);
+                            else eb_printf(&o, ", (char *)mp_s_%zu, sizeof(mp_s_%zu)", pidx, pidx);
+                        } else {
+                            eb_printf(&o, ", mp_n_%zu", pidx);
+                        }
+                    } else if (em_is_str_or_ds(&pv->type)) {
                         if (pv->is_const || pv->is_value) eb_printf(&o, ", mp_s_%zu", pidx);
                         else eb_printf(&o, ", mp_s_%zu, sizeof(mp_s_%zu)", pidx, pidx);
                     } else {
@@ -6813,7 +7564,11 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                     }
                     pidx++;
                 }
-                if (em_is_str_or_ds(&mp->ret_type)) eb_append(&o, ", rpg_sbuf_next(&ctx->sb), 512u");
+                if (em_is_str_or_ds(&mp->ret_type)) {
+                    uint32_t need = em_ret_buf_need(&ec, mp, &mp->ret_type);
+                    if (need < 1024u) need = 1024u;
+                    eb_printf(&o, ", rpg_sbuf_alloc(&ctx->sb, %uu), %uu", need, need);
+                }
                 eb_append(&o, ");\n");
                 /* Marshal OUT parameters back to args[] */
                 for (pj = 0u, pidx = 0u; pj < mp->n_vars; pj++) {
@@ -6824,7 +7579,44 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                             "        if (n_args > %zuu && args[%zu].ptr != NULL "
                             "&& (args[%zu].flags == 0u || (args[%zu].flags & IBMI_ARG_OUT))) {\n",
                             pidx, pidx, pidx, pidx);
-                        if (pv->type.kind == IBMI_IR_TY_DS) {
+                        if (pv->dim > 0u && pv->type.kind != IBMI_IR_TY_DS) {
+                            if (ibmi_ir_type_is_string(&pv->type)) {
+                                unsigned clen = pv->type.length > 0u ? pv->type.length : 1u;
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                    "                rpg_copy_pad((char *)args[%zu].ptr + ai_ * %uu, %uu, mp_s_%zu[ai_]);\n"
+                                    "            }\n",
+                                    pv->dim, clen, pidx, pidx, clen, clen, pidx);
+                            } else if (pv->type.kind == IBMI_IR_TY_PACKED) {
+                                int plen = ibmi_dec_packed_length(pv->type.digits);
+                                if (plen < 1) plen = 4;
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %du <= args[%zu].size; ai_++) {\n"
+                                    "                (void)ibmi_rt_packed_encode128(mp_n_%zu[ai_], %uu, (uint8_t *)args[%zu].ptr + ai_ * %du, %du);\n"
+                                    "            }\n",
+                                    pv->dim, plen, pidx, pidx, pv->type.digits, pidx, plen, plen);
+                            } else if (pv->type.kind == IBMI_IR_TY_ZONED) {
+                                unsigned zlen = pv->type.digits > 0u ? pv->type.digits : 5u;
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                    "                (void)ibmi_rt_zoned_encode128(mp_n_%zu[ai_], %uu, (uint8_t *)args[%zu].ptr + ai_ * %uu);\n"
+                                    "            }\n",
+                                    pv->dim, zlen, pidx, pidx, zlen, pidx, zlen);
+                            } else if (pv->type.kind == IBMI_IR_TY_INT) {
+                                unsigned esz = pv->type.digits <= 5u ? 2u : (pv->type.digits <= 10u ? 4u : 8u);
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && (ai_ + 1u) * %uu <= args[%zu].size; ai_++) {\n"
+                                    "                int%u_t t_ = (int%u_t)mp_n_%zu[ai_]; memcpy((uint8_t *)args[%zu].ptr + ai_ * %uu, &t_, %uu);\n"
+                                    "            }\n",
+                                    pv->dim, esz, pidx, esz * 8u, esz * 8u, pidx, pidx, esz, esz);
+                            } else if (pv->type.kind == IBMI_IR_TY_IND) {
+                                eb_printf(&o,
+                                    "            for (size_t ai_ = 0u; ai_ < %uu && ai_ < args[%zu].size; ai_++) {\n"
+                                    "                ((char *)args[%zu].ptr)[ai_] = mp_n_%zu[ai_] ? '1' : '0';\n"
+                                    "            }\n",
+                                    pv->dim, pidx, pidx, pidx);
+                            }
+                        } else if (pv->type.kind == IBMI_IR_TY_DS) {
                             const IbmiIrDs *pds = ibmi_ir_find_ds(m, mp, pv->type.ds_name);
                             size_t ds_len = pv->type.length > 0u ? (size_t)pv->type.length : 1u;
                             if (pds == NULL) pds = ibmi_ir_find_ds(m, NULL, pv->type.ds_name);
@@ -6872,7 +7664,18 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
                 eb_append(&o, "    }\n");
             }
         } else if (main_proc != NULL) {
+            EmitBuf m_decls, m_body;
+            eb_init(&m_decls);
+            eb_init(&m_body);
+            ec.out = &m_body;
+            ec.proc_decls = &m_decls;
             em_emit_stmt_list(&ec, &main_proc->body, 1);
+            ec.out = &o;
+            ec.proc_decls = NULL;
+            if (m_decls.len > 0u) eb_append_n(&o, m_decls.data, m_decls.len);
+            if (m_body.len > 0u) eb_append_n(&o, m_body.data, m_body.len);
+            eb_free(&m_decls);
+            eb_free(&m_body);
         }
         eb_append(&o, "    if (0) goto rpg_exit;\nrpg_exit:\n");
 
@@ -7005,10 +7808,19 @@ int ibmi_c_emit_module(const IbmiIrModule *m, char **c_out, size_t *c_len_out,
             eb_append(&o, "    }\n");
         }
         eb_append(&o,
-            "    if (ctx->inlr != 0) {\n"
-            "        (void)ibmi_job_actgrp_destroy_mod(job, ag->id, IBMI_MOD_KEY);\n"
+            "    uerr_ = ctx->unhandled_err;\n"
+            "    if (job != NULL && job->last_unhandled_err != 0) {\n"
+            "        if (uerr_ == 0) uerr_ = job->last_unhandled_err;\n"
+            "        job->last_unhandled_err = 0;\n"
+            "    }\n"
+            "    if (ctx->inlr != 0 || uerr_ != 0) {\n"
+            "        (void)ibmi_job_actgrp_destroy_mod(job, ag->id, mkey_);\n"
             "    }\n"
             "    ibmi_job_leave_actgrp(job, ag->id, prev_ag, created_new);\n"
+            "    if (uerr_ != 0) {\n"
+            "        if (err != NULL && err_size > 0u) snprintf(err, err_size, \"RNX%04d: unhandled RPG runtime exception (status %05d)\", uerr_, uerr_);\n"
+            "        return -1;\n"
+            "    }\n"
             "    return 0;\n}\n");
     }
 

@@ -52,15 +52,19 @@ services:
       IBMI_API_TOKEN: "${IBMI_API_TOKEN:-}"
       IBMI_PG_SCHEMA: "${IBMI_PG_SCHEMA:-company}"
       IBMI_CURLIB: "${IBMI_CURLIB:-COMPANY}"
+      IBMI_USER: "${IBMI_USER:-QUSER}"
+      IBMI_LIBL: "${IBMI_LIBL:-}"
+      IBMI_SRC_DIR: "${IBMI_SRC_DIR:-/opt/ibmi/src}"
     expose:
       - "8080"
       - "5250"
       - "2323"
     volumes:
+      - ibmi_objects:/opt/ibmi/objects
       - ibmi_work:/opt/ibmi/work
     read_only: true
     tmpfs:
-      - /tmp:size=64m,nosuid,nodev
+      - /tmp:size=128m,nosuid,nodev
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -102,4 +106,5 @@ services:
 
 volumes:
   postgres_data:
+  ibmi_objects:
   ibmi_work:

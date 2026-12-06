@@ -10,6 +10,7 @@
 
 #include "ibmi_rpc.h"
 #include "ibmi_batch.h"
+#include "ebcdic_tables.h"
 #include "ibmi_dec.h"
 #include "ibmi_splf.h"
 #include "ibmi_sql.h"
@@ -990,6 +991,17 @@ static int rpc_setup_job(IbmiJob *job, const IbmiRpcConfig *cfg,
         ibmi_job_set_curlib(job, curlib);
     }
 
+    if (cfg != NULL && cfg->pg_conninfo != NULL && cfg->pg_conninfo[0] != '\0'
+            && cfg->pg == NULL) {
+        /* Fail closed: never silently fall back to ephemeral local disk when
+         * PostgreSQL persistence is configured but no PG connection is available. */
+        ibmi_job_free(job);
+        snprintf(err, err_size, "PostgreSQL connection unavailable");
+        return -1;
+    }
+    if (cfg != NULL && cfg->confine_paths) {
+        job->disallow_raw_paths = 1;
+    }
     if (cfg != NULL && cfg->pg != NULL) {
         ibmi_job_set_pg(job, cfg->pg, cfg->pg_schema);
     }
@@ -998,6 +1010,9 @@ static int rpc_setup_job(IbmiJob *job, const IbmiRpcConfig *cfg,
     }
     if (cfg != NULL && cfg->jobq_dir != NULL && cfg->jobq_dir[0] != '\0') {
         ibmi_job_set_jobq_dir(job, cfg->jobq_dir);
+    }
+    if (cfg != NULL && cfg->ppcrun_path != NULL && cfg->ppcrun_path[0] != '\0') {
+        ibmi_job_set_ppcrun(job, cfg->ppcrun_path);
     }
     return 0;
 }
@@ -1706,8 +1721,15 @@ static void rpc_handle_call(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
     }
     job_init = 1;
 
-    rrc = ibmi_job_resolve_native(&job, lib[0] ? lib : NULL, pgm,
-                                  NULL, 0u, err, sizeof(err));
+    int is_so = 1;
+    if (job.ppcrun_path[0] != '\0') {
+        rrc = ibmi_job_resolve_program_kind(&job, lib[0] ? lib : NULL, pgm,
+                                            &is_so, NULL, 0u, NULL, 0u,
+                                            err, sizeof(err));
+    } else {
+        rrc = ibmi_job_resolve_native(&job, lib[0] ? lib : NULL, pgm,
+                                      NULL, 0u, err, sizeof(err));
+    }
     if (rrc == 1) {
         char nf_err[128];
         snprintf(nf_err, sizeof(nf_err), "program %s/%s not found",
@@ -1729,9 +1751,79 @@ static void rpc_handle_call(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
         return;
     }
 
+    if (!is_so) {
+        /* Marshal CHAR (ASCII -> CP037) and INT (host -> big-endian) for native *PGM */
+        size_t ai;
+        for (ai = 0u; ai < n_args; ai++) {
+            RpcArgSlot *sl = &slots[ai];
+            if (sl->buf == NULL || sl->byte_len == 0u) continue;
+            if (sl->kind == RPC_ARG_CHAR) {
+                size_t bi;
+                for (bi = 0u; bi < sl->byte_len; bi++) {
+                    uint8_t eb = ibmi_latin1_to_cp037[sl->buf[bi]];
+                    sl->buf[bi] = eb ? eb : 0x40u;
+                }
+            } else if (sl->kind == RPC_ARG_INT) {
+                if (sl->byte_len == 2u) {
+                    uint16_t v;
+                    memcpy(&v, sl->buf, 2u);
+                    sl->buf[0] = (uint8_t)(v >> 8);
+                    sl->buf[1] = (uint8_t)(v & 0xFFu);
+                } else if (sl->byte_len == 4u) {
+                    uint32_t v;
+                    memcpy(&v, sl->buf, 4u);
+                    sl->buf[0] = (uint8_t)(v >> 24);
+                    sl->buf[1] = (uint8_t)(v >> 16);
+                    sl->buf[2] = (uint8_t)(v >> 8);
+                    sl->buf[3] = (uint8_t)(v & 0xFFu);
+                } else if (sl->byte_len == 8u) {
+                    uint64_t v;
+                    memcpy(&v, sl->buf, 8u);
+                    sl->buf[0] = (uint8_t)(v >> 56);
+                    sl->buf[1] = (uint8_t)(v >> 48);
+                    sl->buf[2] = (uint8_t)(v >> 40);
+                    sl->buf[3] = (uint8_t)(v >> 32);
+                    sl->buf[4] = (uint8_t)(v >> 24);
+                    sl->buf[5] = (uint8_t)(v >> 16);
+                    sl->buf[6] = (uint8_t)(v >> 8);
+                    sl->buf[7] = (uint8_t)(v & 0xFFu);
+                }
+            }
+        }
+    }
+
     crc = ibmi_job_call_native(&job, lib[0] ? lib : NULL, pgm,
                                n_args > 0u ? cargs : NULL, n_args,
                                err, sizeof(err));
+    if (crc == 0 && !is_so) {
+        size_t ai;
+        for (ai = 0u; ai < n_args; ai++) {
+            RpcArgSlot *sl = &slots[ai];
+            if (sl->buf == NULL || sl->byte_len == 0u) continue;
+            if (sl->kind == RPC_ARG_CHAR) {
+                size_t bi;
+                for (bi = 0u; bi < sl->byte_len; bi++) {
+                    uint32_t cp = ibmi_cp037[sl->buf[bi]];
+                    sl->buf[bi] = (cp >= 0x20u && cp <= 0x7Eu) ? (uint8_t)cp : (uint8_t)' ';
+                }
+            } else if (sl->kind == RPC_ARG_INT) {
+                if (sl->byte_len == 2u) {
+                    uint16_t v = ((uint16_t)sl->buf[0] << 8) | (uint16_t)sl->buf[1];
+                    memcpy(sl->buf, &v, 2u);
+                } else if (sl->byte_len == 4u) {
+                    uint32_t v = ((uint32_t)sl->buf[0] << 24) | ((uint32_t)sl->buf[1] << 16)
+                               | ((uint32_t)sl->buf[2] << 8) | (uint32_t)sl->buf[3];
+                    memcpy(sl->buf, &v, 4u);
+                } else if (sl->byte_len == 8u) {
+                    uint64_t v = ((uint64_t)sl->buf[0] << 56) | ((uint64_t)sl->buf[1] << 48)
+                               | ((uint64_t)sl->buf[2] << 40) | ((uint64_t)sl->buf[3] << 32)
+                               | ((uint64_t)sl->buf[4] << 24) | ((uint64_t)sl->buf[5] << 16)
+                               | ((uint64_t)sl->buf[6] << 8) | (uint64_t)sl->buf[7];
+                    memcpy(sl->buf, &v, 8u);
+                }
+            }
+        }
+    }
     if (crc != 0) {
         rpc_buf_init(&out);
         rpc_buf_append(&out, "{\"ok\":false,\"lib\":");
@@ -1847,6 +1939,12 @@ static void rpc_handle_cl(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
     if (cfg != NULL && cfg->src_dir != NULL && cfg->src_dir[0] != '\0') {
         bctx.src_root = cfg->src_dir;
     }
+    if (cfg != NULL && cfg->confine_paths) {
+        bctx.confine_paths = 1;
+        bctx.disallow_host_build = cfg->enable_cl_build ? 0 : 1;
+        bctx.tostmf_root = (cfg->spool_dir != NULL && cfg->spool_dir[0] != '\0')
+                           ? cfg->spool_dir : job.spool_dir;
+    }
     (void)ibmi_build_exec_cl(&bctx, jcmd->str, &bres);
 
     if (bres.rc == 0) {
@@ -1893,14 +1991,70 @@ static void rpc_handle_cl(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
  * 8. POST /api/sql
  * ========================================================================= */
 
+static void rpc_sql_skip_ws_and_comments(const char **pp)
+{
+    const char *p = *pp;
+    while (p != NULL && *p != '\0') {
+        ibmi_sql_skip_ws(&p);
+        if (p[0] == '-' && p[1] == '-') {
+            p += 2;
+            while (*p != '\0' && *p != '\n') p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p != '\0' && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p != '\0') p += 2;
+            continue;
+        }
+        break;
+    }
+    *pp = p;
+}
+
+static const char *strcasestr_ascii(const char *hay, const char *needle)
+{
+    size_t nlen;
+    if (hay == NULL || needle == NULL || needle[0] == '\0') return NULL;
+    nlen = strlen(needle);
+    for (; *hay != '\0'; hay++) {
+        if (strncasecmp(hay, needle, nlen) == 0) return hay;
+    }
+    return NULL;
+}
+
 static int rpc_sql_is_select(const char *sql)
 {
     const char *p = sql;
     if (p == NULL) {
         return 0;
     }
-    ibmi_sql_skip_ws(&p);
+    rpc_sql_skip_ws_and_comments(&p);
     return ibmi_sql_peek_kw(p, "SELECT");
+}
+
+static int rpc_sql_refs_internal_table(const char *sql)
+{
+    const char *p = sql;
+    if (p == NULL) return 0;
+    while (*p != '\0') {
+        if (*p == '\'') {
+            p++;
+            while (*p != '\0') {
+                if (*p == '\'' && p[1] == '\'') { p += 2; continue; }
+                if (*p == '\'') { p++; break; }
+                p++;
+            }
+            continue;
+        }
+        if (*p == '_'
+                && strncasecmp(p, "_ibmi_", 6u) == 0
+                && (p == sql || (!isalnum((unsigned char)p[-1]) && p[-1] != '_'))) {
+            return 1;
+        }
+        p++;
+    }
+    return 0;
 }
 
 static void rpc_handle_sql(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
@@ -1973,7 +2127,12 @@ static void rpc_handle_sql(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
     ibmi_rt_sql_init(&sql_ctx, &job);
     rpc_buf_init(&out);
 
-    if (rpc_sql_is_select(jsql->str)) {
+    if (rpc_sql_refs_internal_table(jsql->str)) {
+        if (metrics != NULL) metrics->sql_err++;
+        rpc_buf_append(&out, "{\"ok\":false,\"sqlcode\":-551,"
+                             "\"sqlstate\":\"42501\",\"error\":"
+                             "\"access to internal _ibmi_* tables is forbidden\"}");
+    } else if (rpc_sql_is_select(jsql->str)) {
         int handled_pg = 0;
 
         /* Prefer native PostgreSQL SQL pushdown when PG is attached. */
@@ -1990,7 +2149,14 @@ static void rpc_handle_sql(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
                 int trc = ibmi_pg_translate_select_sql_ex(
                     jsql->str, def_schema, qtemp_schema, pg_sql, RPC_PG_SQL_CAP,
                     &param_count, err, sizeof(err));
-                if (trc < 0) {
+                if (trc != 0 && strcasestr_ascii(jsql->str, "FINAL") != NULL
+                        && strcasestr_ascii(jsql->str, "TABLE") != NULL) {
+                    if (metrics != NULL) metrics->sql_err++;
+                    rpc_buf_append(&out, "{\"ok\":false,\"sqlcode\":-104,"
+                                         "\"sqlstate\":\"25006\",\"error\":"
+                                         "\"mutating FINAL TABLE statement rejected in read-only SELECT mode\"}");
+                    handled_pg = 1;
+                } else if (trc < 0) {
                     /* Fail-closed on rejected / multi-statement SQL. */
                     if (metrics != NULL) metrics->sql_err++;
                     rpc_buf_append(&out, "{\"ok\":false,\"sqlcode\":-104,"
@@ -2138,6 +2304,11 @@ static void rpc_handle_sql(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
                             ibmi_rt_fmt_dec(cell->i64_val, cell->scale,
                                             numbuf, sizeof(numbuf));
                             rpc_buf_append_json_cstr(&out, numbuf);
+                        } else if (cell->kind == IBMI_SQLVAL_DEC128) {
+                            char numbuf[80];
+                            ibmi_rt_fmt_dec128(cell->i128_val, cell->scale,
+                                               numbuf, sizeof(numbuf));
+                            rpc_buf_append_json_cstr(&out, numbuf);
                         } else {
                             rpc_buf_append_json_cstr(&out, cell->str_val);
                         }
@@ -2158,6 +2329,11 @@ static void rpc_handle_sql(const IbmiRpcConfig *cfg, IbmiRpcMetrics *metrics,
                 if (metrics != NULL) metrics->sql_err++;
             }
         }
+    } else if (cfg != NULL && cfg->sql_readonly) {
+        if (metrics != NULL) metrics->sql_err++;
+        rpc_buf_append(&out, "{\"ok\":false,\"sqlcode\":-104,"
+                             "\"sqlstate\":\"25006\",\"error\":"
+                             "\"mutating SQL rejected: /api/sql is configured read-only\"}");
     } else {
         int rc = ibmi_rt_sql_exec(&sql_ctx, jsql->str, NULL, 0u);
         int ok = (rc >= 0);
@@ -2592,6 +2768,12 @@ static int rpc_batch_exec_cb(const IbmiBatchJob *bj, void *ud,
     if (bctx->cfg != NULL && bctx->cfg->src_dir != NULL
             && bctx->cfg->src_dir[0] != '\0') {
         build_ctx.src_root = bctx->cfg->src_dir;
+    }
+    if (bctx->cfg != NULL && bctx->cfg->confine_paths) {
+        build_ctx.confine_paths = 1;
+        build_ctx.disallow_host_build = bctx->cfg->enable_cl_build ? 0 : 1;
+        build_ctx.tostmf_root = (bctx->spool_dir != NULL && bctx->spool_dir[0] != '\0')
+                                ? bctx->spool_dir : job.spool_dir;
     }
     memset(&bres, 0, sizeof(bres));
     s_rc = ibmi_build_exec_cl_script(&build_ctx, bj->cmd, &bres, NULL, NULL);

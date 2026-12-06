@@ -6349,11 +6349,14 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
                               "unknown bits", (unsigned long long)site, r);
         }
     }
+    int found_flag = 0;
+    int equal_flag = 0;
+    int have_probe = 0;
     if (machine->gpr[6] == 240u) {
         /* SETGT: r6=240 (0xF0). Either SETGT *HIVAL (r5=0, unknown or all-0xFF
          * key buffer) or keyed SETGT (r4=key_len, r5=key_fields, desc+64=key). */
         if (file->key_count == 0
-                || (file->setgt_high == NULL && file->setgt == NULL)) {
+                || (file->setgt_high == NULL && file->setgt == NULL && file->setgt_probe == NULL)) {
             ppc_check_failure(machine, "db-setgt at 0x%llx: %s has no "
                               "key, so a SETGT operation is not defined",
                               (unsigned long long)site, file->name);
@@ -6391,14 +6394,17 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
             }
         }
         if (machine->gpr[5] == 0u && file->setgt_high != NULL
-                && (file->setgt == NULL
+                && ((file->setgt == NULL && file->setgt_probe == NULL)
                     || opaque_mi_unknown_bytes(machine, key_ptr, 0,
                                                (size_t)machine->gpr[4])
                     || db_bytes_all_val(machine, key_ptr,
                                         (size_t)machine->gpr[4], 0xFFu))) {
             status = file->setgt_high(file->store);
+            found_flag = 0;
+            equal_flag = 0;
+            have_probe = 1;
         } else {
-            if (file->setgt == NULL) {
+            if (file->setgt == NULL && file->setgt_probe == NULL) {
                 ppc_check_failure(machine, "db-setgt at 0x%llx: %s has no "
                                   "keyed setgt callback",
                                   (unsigned long long)site, file->name);
@@ -6409,8 +6415,15 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
                                   "holds unknown bytes",
                                   (unsigned long long)site);
             }
-            status = file->setgt(file->store, machine->mem + key_ptr,
-                                 (size_t)machine->gpr[4]);
+            if (file->setgt_probe != NULL) {
+                status = file->setgt_probe(file->store, machine->mem + key_ptr,
+                                           (size_t)machine->gpr[4], &found_flag);
+                have_probe = 1;
+            } else {
+                status = file->setgt(file->store, machine->mem + key_ptr,
+                                     (size_t)machine->gpr[4]);
+                found_flag = (status == PPC_JOB_STORE_OK) ? 1 : 0;
+            }
         }
         if (status != PPC_JOB_STORE_OK && status != PPC_JOB_STORE_NOT_FOUND
                 && status != PPC_JOB_STORE_EOF) {
@@ -6420,7 +6433,7 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
         }
     } else if (machine->gpr[6] == 241u) {
         /* Keyed SETLL: r4=key_len, r5=key_fields, r6=241 (0xF1). */
-        if (file->setll == NULL) {
+        if (file->setll == NULL && file->setll_probe == NULL) {
             ppc_check_failure(machine, "db-setll at 0x%llx: %s has no setll",
                               (unsigned long long)site, file->name);
         }
@@ -6429,8 +6442,15 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
                             err, sizeof(err)) != 0) {
             ppc_check_failure(machine, "%s", err);
         }
-        status = file->setll(file->store, machine->mem + key_ptr,
-                             (size_t)key_len);
+        if (file->setll_probe != NULL) {
+            status = file->setll_probe(file->store, machine->mem + key_ptr,
+                                       (size_t)key_len, &found_flag, &equal_flag);
+            have_probe = 1;
+        } else {
+            status = file->setll(file->store, machine->mem + key_ptr,
+                                 (size_t)key_len);
+            found_flag = (status == PPC_JOB_STORE_OK) ? 1 : 0;
+        }
         if (status != PPC_JOB_STORE_OK && status != PPC_JOB_STORE_NOT_FOUND
                 && status != PPC_JOB_STORE_EOF) {
             ppc_check_failure(machine, "db-setll at 0x%llx: store %s "
@@ -6444,6 +6464,15 @@ static void run_db_setgt(PpcMachine *machine, const PpcStub *stub,
                           (unsigned long long)machine->gpr[4],
                           (unsigned long long)machine->gpr[5],
                           (unsigned long long)machine->gpr[6]);
+    }
+    if (have_probe && binding->f_base != 0u
+            && binding->f_base + RPG_FB_EQUAL_STATUS < machine->mem_size) {
+        uint8_t found_byte = found_flag ? 0xF1u : 0xF0u;
+        uint8_t eq_byte = equal_flag ? 0x00u : 0x01u;
+        ppc_write_bytes(machine, binding->f_base + RPG_FB_FOUND, &found_byte, 1u);
+        if (machine->gpr[6] == 241u) {
+            ppc_write_bytes(machine, binding->f_base + RPG_FB_EQUAL_STATUS, &eq_byte, 1u);
+        }
     }
     ppc_write_bytes(machine, fcb + RPG_FCB_STATUS, status_ok, 4u);
     args[0] = fcb;
@@ -6495,6 +6524,18 @@ static void run_db_setposn(PpcMachine *machine, const PpcStub *stub,
             && status != PPC_JOB_STORE_EOF) {
         ppc_check_failure(machine, "db-setposn at 0x%llx: store %s returned status %d",
                           (unsigned long long)site, file->name, status);
+    }
+    {
+        int found_pos = 0;
+        if (machine->gpr[4] == 0xF0u && status == PPC_JOB_STORE_OK) {
+            found_pos = (file->record_count == NULL
+                         || file->record_count(file->store) > 0u) ? 1 : 0;
+        }
+        if (binding->f_base != 0u
+                && binding->f_base + RPG_FB_FOUND < machine->mem_size) {
+            uint8_t found_byte = found_pos ? 0xF1u : 0xF0u;
+            ppc_write_bytes(machine, binding->f_base + RPG_FB_FOUND, &found_byte, 1u);
+        }
     }
     ppc_write_bytes(machine, fcb + RPG_FCB_STATUS, status_ok, 4u);
     args[0] = fcb;
@@ -7553,7 +7594,7 @@ static int da_parse_header(PpcMachine *machine, uint64_t site,
 
 static int da_parse_desc_a(PpcMachine *machine, uint64_t block, uint64_t site,
                            uint64_t *desc_a_out, uint64_t *value_addr,
-                           PpcJobDataArea **area_out,
+                           PpcJobDataArea **area_out, uint16_t *caller_len_out,
                            char *err, size_t err_size)
 {
     static const uint8_t libl[10] = {0x5C, 0xD3, 0xC9, 0xC2, 0xD3,
@@ -7627,19 +7668,31 @@ static int da_parse_desc_a(PpcMachine *machine, uint64_t block, uint64_t site,
         }
         return -1;
     }
-    if (type != 1 || area->type != PPC_JOB_DATA_AREA_PACKED
-            || area->digits != digits || area->decimals != decimals
-            || area->length != (unsigned)ppc_job_packed_length(digits)) {
-        snprintf(err, err_size, "data area at 0x%llx: %s descriptor "
-                 "type=%llu digits=%llu decimals=%llu does not match the "
-                 "run row", (unsigned long long)site, name,
-                 (unsigned long long)type, (unsigned long long)digits,
-                 (unsigned long long)decimals);
+    if (area->type == PPC_JOB_DATA_AREA_PACKED) {
+        if (type != 1 || area->digits != digits || area->decimals != decimals
+                || area->length != (unsigned)ppc_job_packed_length(digits)) {
+            snprintf(err, err_size, "data area at 0x%llx: %s descriptor "
+                     "type=%llu digits=%llu decimals=%llu does not match the "
+                     "run row", (unsigned long long)site, name,
+                     (unsigned long long)type, (unsigned long long)digits,
+                     (unsigned long long)decimals);
+            return -1;
+        }
+    } else if (area->type == PPC_JOB_DATA_AREA_CHAR || area->type == PPC_JOB_DATA_AREA_LGL) {
+        if (type == 1) {
+            snprintf(err, err_size, "data area at 0x%llx: %s is *CHAR/*LGL "
+                     "but descriptor expects *DEC", (unsigned long long)site, name);
+            return -1;
+        }
+    } else {
+        snprintf(err, err_size, "data area at 0x%llx: unsupported type %d for %s",
+                 (unsigned long long)site, area->type, name);
         return -1;
     }
     *desc_a_out = desc_a;
     *value_addr = value;
     *area_out = area;
+    if (caller_len_out != NULL) *caller_len_out = (uint16_t)digits;
     return 0;
 }
 
@@ -7648,6 +7701,7 @@ static void da_in(PpcMachine *machine, uint64_t block, uint64_t site)
     PpcJobDataArea *area;
     uint64_t desc_a = 0;
     uint64_t value_addr = 0;
+    uint16_t caller_digits = 0u;
     uint64_t args[1];
     uint8_t packed[8];
     uint8_t zero[8];
@@ -7657,8 +7711,37 @@ static void da_in(PpcMachine *machine, uint64_t block, uint64_t site)
     unsigned i;
     char err[384];
     if (da_parse_desc_a(machine, block, site, &desc_a, &value_addr, &area,
-                        err, sizeof(err)) != 0) {
+                        &caller_digits, err, sizeof(err)) != 0) {
         ppc_check_failure(machine, "%s", err);
+    }
+    if (area->type == PPC_JOB_DATA_AREA_CHAR || area->type == PPC_JOB_DATA_AREA_LGL) {
+        const uint8_t *src = ppc_job_data_area_bytes(area);
+        size_t caller_len = (caller_digits > 0u) ? (size_t)caller_digits : area->length;
+        size_t copy_len = (caller_len < area->length) ? caller_len : area->length;
+        if (value_addr >= machine->mem_size || caller_len > machine->mem_size - (size_t)value_addr) {
+            ppc_check_failure(machine, "data-area in at 0x%llx: %s length %zu out of bounds",
+                              (unsigned long long)site, area->name, caller_len);
+        }
+        if (copy_len > 0u) {
+            ppc_write_bytes(machine, value_addr, src, copy_len);
+        }
+        if (caller_len > copy_len) {
+            uint8_t pad[64];
+            size_t rem = caller_len - copy_len;
+            size_t off = copy_len;
+            memset(pad, 0x40, sizeof(pad));
+            while (rem > 0u) {
+                size_t chunk = rem < sizeof(pad) ? rem : sizeof(pad);
+                ppc_write_bytes(machine, value_addr + off, pad, chunk);
+                off += chunk;
+                rem -= chunk;
+            }
+        }
+        ppc_write_bytes(machine, desc_a + QRNXIOU_LOCK_OFF, &lock, 1u);
+        ppc_mark_unknown(machine, desc_a + QRNXIOU_RESOLVED_OFF, QRNXIOU_RESOLVED_LEN);
+        args[0] = value_addr;
+        capture_call(machine, "data-area", args, 1, site);
+        return;
     }
     if (area->type != PPC_JOB_DATA_AREA_PACKED) {
         ppc_check_failure(machine, "data-area in at 0x%llx: %s is not *DEC",
@@ -7754,11 +7837,55 @@ static int da_persist_packed(const PpcJobDataArea *area, int64_t value,
     return 0;
 }
 
+static int da_persist_char(const PpcJobDataArea *area, const uint8_t *bytes,
+                           size_t len, char *err, size_t err_size)
+{
+    char tmp_path[560];
+    char hdr[64];
+    int n, fd;
+    size_t i, written = 0u;
+    if (area->path[0] == '\0') return 0;
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", area->path) >= (int)sizeof(tmp_path)) {
+        snprintf(err, err_size, "data-area persist: path too long for %s", area->name);
+        return -1;
+    }
+    n = snprintf(hdr, sizeof(hdr), "%s:%zu:",
+                 area->type == PPC_JOB_DATA_AREA_LGL ? "LGL" : "CHAR", len);
+    if (n <= 0 || (size_t)n >= sizeof(hdr)) return -1;
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        snprintf(err, err_size, "data-area persist: cannot open temp for %s: %s",
+                 area->name, strerror(errno));
+        return -1;
+    }
+    while (written < (size_t)n) {
+        ssize_t w = write(fd, hdr + written, (size_t)n - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd); (void)unlink(tmp_path); return -1;
+        }
+        written += (size_t)w;
+    }
+    for (i = 0u; i < len; i++) {
+        uint32_t cp = ibmi_cp037[bytes[i]];
+        char ch = (cp >= 0x20u && cp <= 0x7Eu) ? (char)cp : ' ';
+        if (write(fd, &ch, 1u) != 1) {
+            close(fd); (void)unlink(tmp_path); return -1;
+        }
+    }
+    if (write(fd, "\n", 1u) != 1 || close(fd) != 0 || rename(tmp_path, area->path) != 0) {
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
 static void da_out(PpcMachine *machine, uint64_t block, uint64_t site)
 {
     PpcJobDataArea *area;
     uint64_t desc_a = 0;
     uint64_t value_addr = 0;
+    uint16_t caller_digits = 0u;
     uint64_t args[1];
     uint8_t raw[16];
     int64_t value;
@@ -7767,8 +7894,32 @@ static void da_out(PpcMachine *machine, uint64_t block, uint64_t site)
     unsigned i;
     char err[384];
     if (da_parse_desc_a(machine, block, site, &desc_a, &value_addr, &area,
-                        err, sizeof(err)) != 0) {
+                        &caller_digits, err, sizeof(err)) != 0) {
         ppc_check_failure(machine, "%s", err);
+    }
+    if (area->type == PPC_JOB_DATA_AREA_CHAR || area->type == PPC_JOB_DATA_AREA_LGL) {
+        size_t caller_len = (caller_digits > 0u) ? (size_t)caller_digits : area->length;
+        size_t copy_len = (caller_len < area->length) ? caller_len : area->length;
+        uint8_t *dst = area->ext_value != NULL ? area->ext_value : area->value;
+        if (value_addr >= machine->mem_size || copy_len > machine->mem_size - (size_t)value_addr
+                || ppc_mem_unknown_any(machine, value_addr, copy_len)) {
+            ppc_check_failure(machine, "data-area out at 0x%llx: %s caller value invalid/unknown",
+                              (unsigned long long)site, area->name);
+        }
+        if (area->length > 0u) {
+            memset(dst, 0x40, area->length);
+        }
+        if (copy_len > 0u) {
+            memcpy(dst, machine->mem + value_addr, copy_len);
+        }
+        if (area->path[0] != '\0' && da_persist_char(area, dst, area->length, err, sizeof(err)) != 0) {
+            ppc_check_failure(machine, "%s", err);
+        }
+        ppc_mark_unknown(machine, desc_a + QRNXIOU_LOCK_OFF, 1u);
+        ppc_mark_unknown(machine, desc_a + QRNXIOU_RESOLVED_OFF, QRNXIOU_RESOLVED_LEN);
+        args[0] = value_addr;
+        capture_call(machine, "data-area", args, 1, site);
+        return;
     }
     if (area->type != PPC_JOB_DATA_AREA_PACKED) {
         ppc_check_failure(machine, "data-area out at 0x%llx: %s is not *DEC",

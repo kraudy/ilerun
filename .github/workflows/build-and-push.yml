@@ -64,10 +64,17 @@ jobs:
           make -C c no-python
           test "$(nm -g c/build/libibmi.a | grep -Ec ' [TD] ppc_')" -eq 0
           make -C decompile check
+          make -C decompile check-sanitize
           sh c/tests/k8s_manifest_test.sh
 
-      - name: Verify Clang -O2 -D_FORTIFY_SOURCE=3 clean build
+      - name: Verify GCC & Clang -O2 -D_FORTIFY_SOURCE=3 clean builds
         run: |
+          make -C c -j"$(nproc)" BUILD=build-gcc-hard CC=gcc \
+            CFLAGS="-O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fPIC -std=c11 -Wall -Wextra -Werror" \
+            LDFLAGS="-pie -Wl,-z,relro,-z,now" \
+            build-gcc-hard/libibmi.a build-gcc-hard/ibmilib build-gcc-hard/ibmitermd \
+            build-gcc-hard/ibmic build-gcc-hard/ppcrun
+          rm -rf c/build-gcc-hard
           make -C c -j"$(nproc)" BUILD=build-clang CC=clang \
             CFLAGS="-O2 -D_FORTIFY_SOURCE=3 -std=c11 -Wall -Wextra -Werror" \
             build-clang/libibmi.a build-clang/ibmilib build-clang/ibmitermd \
@@ -80,12 +87,13 @@ jobs:
             test-negative \
             json-test sha-test bitset-test machine-mem abi-runtime-test \
             service-dispatch-test service-dispatch-negative tracecmp-negative \
-            instruction-focus known-eq-test record-store \
+            instruction-focus known-eq-test record-store libibmi-test dt-cvt-test \
             step2-test step3a-test step3b-test step3c-test step4-test \
             step5-test step6-test step8-test step9-test step10-test \
             step11-test step12-test step13-test step14-test step15-test \
             step16-test step17-test step18-test step19-test step20-test \
-            step21-test step22-test step23-test rpg-fixes-test fuzz-cleanroom
+            step21-test step22-test step23-test rpg-fixes-test fuzz-cleanroom \
+            enterprise-corpus-test
 
       - name: Run live PostgreSQL 18 least-privilege, concurrency, collation & SQL gate
         env:
@@ -93,11 +101,14 @@ jobs:
           IBMI_PG_CONNINFO: host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app password=ibmi_app sslmode=disable
         run: |
           psql "$IBMI_PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -f init-pg.sql
+          PGHOST=127.0.0.1 PGPORT=5432 PGPASSWORD=ibmi POSTGRES_USER=ibmi POSTGRES_DB=ibmi \
+            DB_APP_USER=ibmi_app DB_APP_PASSWORD=ibmi_app sh deploy/db/02-app-role.sh
           make -C c step21-pg-live step22-pg-live step23-pg-live
 
       - name: Run sanitizer gates (ASan/UBSan/LSan + TSan, incl. fuzz-cleanroom & live PG 18)
         run: |
-          make -C c fuzz-cleanroom-leak rpg-fixes-leak step6-tsan step19-leak step20-leak step21-tsan step23-tsan
+          IBMI_CC_SANITIZE=address,undefined make -C c rpg-fixes-leak
+          make -C c fuzz-cleanroom-leak step6-tsan step19-leak step20-leak step21-tsan step23-tsan
           IBMI_PG_CONNINFO="host=127.0.0.1 port=5432 dbname=ibmi user=ibmi_app password=ibmi_app sslmode=disable" \
             make -C c step21-leak step22-leak step23-leak
 

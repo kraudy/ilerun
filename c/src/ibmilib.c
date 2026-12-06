@@ -10,19 +10,27 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
+#include "ebcdic_tables.h"
 #include "ibmi_build.h"
 #include "ibmi_job.h"
 #include "ibmi_lib.h"
 #include "ibmi_sql.h"
 #include "ibmi_store_ops.h"
+#include "ppc_json.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *g_argv0 = NULL;
 
 #define IBMILIB_MAX_SQL_FILE (16u * 1024u * 1024u)
 
@@ -43,8 +51,10 @@ static void print_usage(FILE *f)
           "  ibmilib pgload <conninfo> <schema> <lib_dir_or_savf>\n"
           "  ibmilib cl [--src-root <dir>] [--pg <conninfo>] [--pg-schema <schema>] "
           "<lib_dir> \"<CL COMMAND>\"\n"
-          "  ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM "
-          "[--arg HEX|str:TEXT|@FILE]* [--print-args]\n",
+          "  ibmilib call --lib LIB=DIR [--curlib LIB] [--ppcrun PATH] [LIB/]PGM "
+          "[--arg HEX|str:TEXT|@FILE]* [--print-args]\n"
+          "  ibmilib diff --lib LIB=DIR [--curlib LIB] [--ppcrun PATH] [--timestamp ISO26] "
+          "[--ref SNAPSHOT.json] [--arg HEX|str:TEXT|@FILE]* [LIB/]PGM\n",
           f);
 }
 
@@ -601,6 +611,38 @@ static int parse_call_arg_spec(const char *spec, uint8_t **buf_out,
     return 0;
 }
 
+static void resolve_default_ppcrun(const char *explicit_path, char *out, size_t cap)
+{
+    const char *envp;
+    out[0] = '\0';
+    if (explicit_path != NULL && explicit_path[0] != '\0') {
+        snprintf(out, cap, "%s", explicit_path);
+        return;
+    }
+    envp = getenv("IBMI_PPCRUN");
+    if (envp != NULL && envp[0] != '\0' && access(envp, X_OK) == 0) {
+        snprintf(out, cap, "%s", envp);
+        return;
+    }
+    if (g_argv0 != NULL) {
+        const char *sl = strrchr(g_argv0, '/');
+        if (sl != NULL && sl > g_argv0) {
+            char cand[512];
+            size_t dlen = (size_t)(sl - g_argv0);
+            if (dlen + 8u < sizeof(cand)) {
+                snprintf(cand, sizeof(cand), "%.*s/ppcrun", (int)dlen, g_argv0);
+                if (access(cand, X_OK) == 0 && strlen(cand) < cap) {
+                    memcpy(out, cand, strlen(cand) + 1u);
+                    return;
+                }
+            }
+        }
+    }
+    if (access("/usr/local/bin/ppcrun", X_OK) == 0) {
+        snprintf(out, cap, "/usr/local/bin/ppcrun");
+    }
+}
+
 static int cmd_call(int argc, char **argv)
 {
     const char *libs[32];
@@ -609,6 +651,9 @@ static int cmd_call(int argc, char **argv)
     const char *pg_conninfo = NULL;
     const char *pg_schema = NULL;
     const char *user = NULL;
+    const char *ppcrun_opt = NULL;
+    const char *timestamp = NULL;
+    char ppcrun_buf[512];
     const char *pgm_spec = NULL;
     const char *arg_specs[IBMILIB_CALL_MAX_ARGS];
     size_t n_args = 0u;
@@ -642,6 +687,10 @@ static int cmd_call(int argc, char **argv)
             pg_schema = argv[++i];
         } else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) {
             user = argv[++i];
+        } else if (strcmp(argv[i], "--ppcrun") == 0 && i + 1 < argc) {
+            ppcrun_opt = argv[++i];
+        } else if (strcmp(argv[i], "--timestamp") == 0 && i + 1 < argc) {
+            timestamp = argv[++i];
         } else if (strcmp(argv[i], "--arg") == 0 && i + 1 < argc) {
             if (n_args >= IBMILIB_CALL_MAX_ARGS) {
                 fprintf(stderr, "ibmilib call: too many --arg entries (max %u)\n",
@@ -683,6 +732,13 @@ static int cmd_call(int argc, char **argv)
     }
 
     ibmi_job_init(&job);
+    resolve_default_ppcrun(ppcrun_opt, ppcrun_buf, sizeof(ppcrun_buf));
+    if (ppcrun_buf[0] != '\0') {
+        ibmi_job_set_ppcrun(&job, ppcrun_buf);
+    }
+    if (timestamp != NULL && timestamp[0] != '\0') {
+        ibmi_job_set_timestamp(&job, timestamp);
+    }
     if (user != NULL && user[0] != '\0') {
         snprintf(job.user, sizeof(job.user), "%s", user);
     }
@@ -773,18 +829,586 @@ done:
     return rc;
 }
 
+static int diff_copy_file(const char *src, const char *dst)
+{
+    int in_fd = open(src, O_RDONLY);
+    int out_fd;
+    char buf[8192];
+    ssize_t n;
+    struct stat st;
+    if (in_fd < 0) return -1;
+    if (fstat(in_fd, &st) != 0) { close(in_fd); return -1; }
+    out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777u);
+    if (out_fd < 0) { close(in_fd); return -1; }
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                close(in_fd); close(out_fd); return -1;
+            }
+            off += w;
+        }
+    }
+    close(in_fd);
+    return close(out_fd) == 0 && n == 0 ? 0 : -1;
+}
+
+static int diff_copy_tree(const char *src, const char *dst, int depth)
+{
+    struct stat lst;
+    if (depth > 16) return -1;
+    if (lstat(src, &lst) != 0) return -1;
+    if (S_ISLNK(lst.st_mode)) {
+        char target[1024];
+        ssize_t tl = readlink(src, target, sizeof(target) - 1u);
+        if (tl < 0) return -1;
+        target[tl] = '\0';
+        return symlink(target, dst);
+    }
+    if (S_ISREG(lst.st_mode)) {
+        return diff_copy_file(src, dst);
+    }
+    if (S_ISDIR(lst.st_mode)) {
+        DIR *d;
+        struct dirent *de;
+        if (mkdir(dst, 0755) != 0 && errno != EEXIST) return -1;
+        d = opendir(src);
+        if (d == NULL) return -1;
+        while ((de = readdir(d)) != NULL) {
+            char sp[1024], dp[1024];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (snprintf(sp, sizeof(sp), "%s/%s", src, de->d_name) >= (int)sizeof(sp)
+                    || snprintf(dp, sizeof(dp), "%s/%s", dst, de->d_name) >= (int)sizeof(dp)) {
+                closedir(d);
+                return -1;
+            }
+            if (diff_copy_tree(sp, dp, depth + 1) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+        closedir(d);
+        return 0;
+    }
+    return 0;
+}
+
+static void diff_rm_tree(const char *path, int depth)
+{
+    struct stat lst;
+    if (depth > 16 || path == NULL || path[0] == '\0') return;
+    if (lstat(path, &lst) != 0) return;
+    if (S_ISDIR(lst.st_mode)) {
+        DIR *d = opendir(path);
+        if (d != NULL) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                char child[1024];
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) < (int)sizeof(child)) {
+                    diff_rm_tree(child, depth + 1);
+                }
+            }
+            closedir(d);
+        }
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+static int diff_is_store_dir(const char *path)
+{
+    char mf[1100];
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    if (snprintf(mf, sizeof(mf), "%s/manifest.json", path) >= (int)sizeof(mf)) return 0;
+    return access(mf, R_OK) == 0 ? 1 : 0;
+}
+
+static int diff_eq_ci(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void diff_unlink_pgm_so_ci(const char *lib_dir, const char *pgm_name)
+{
+    char want[300];
+    DIR *d;
+    struct dirent *de;
+    if (snprintf(want, sizeof(want), "%s.pgm.so", pgm_name) >= (int)sizeof(want)) return;
+    d = opendir(lib_dir);
+    if (d == NULL) return;
+    while ((de = readdir(d)) != NULL) {
+        if (diff_eq_ci(de->d_name, want)) {
+            char full[1024];
+            if (snprintf(full, sizeof(full), "%s/%s", lib_dir, de->d_name) < (int)sizeof(full)) {
+                (void)unlink(full);
+            }
+        }
+    }
+    closedir(d);
+}
+
+static int diff_compare_pf_dirs(const char *lib_name, const char *dir_a, const char *dir_b)
+{
+    DIR *d = opendir(dir_a);
+    struct dirent *de;
+    int diffs = 0;
+    if (d != NULL) {
+        while ((de = readdir(d)) != NULL) {
+            size_t nl = strlen(de->d_name);
+            char pa[1024], pb[1024], err[256];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (snprintf(pa, sizeof(pa), "%s/%s", dir_a, de->d_name) >= (int)sizeof(pa)
+                    || snprintf(pb, sizeof(pb), "%s/%s", dir_b, de->d_name) >= (int)sizeof(pb)) {
+                continue;
+            }
+            if (diff_is_store_dir(pa)) {
+                IbmiStore *sa = NULL, *sb = NULL;
+                uint64_t ca = 0u, cb = 0u, r;
+                if (!diff_is_store_dir(pb)) {
+                    printf("DIFF pf %s/%s: present in native_so, missing in ppcrun\n",
+                           lib_name, de->d_name);
+                    diffs++;
+                    continue;
+                }
+                if (ibmi_store_open(pa, IBMI_STORE_INPUT, &sa, err, sizeof(err)) != IBMI_STORE_OK
+                        || ibmi_store_open(pb, IBMI_STORE_INPUT, &sb, err, sizeof(err)) != IBMI_STORE_OK) {
+                    printf("DIFF pf %s/%s: store open failed (%s)\n", lib_name, de->d_name, err);
+                    diffs++;
+                    if (sa) ibmi_store_close(sa);
+                    if (sb) ibmi_store_close(sb);
+                    continue;
+                }
+                ca = ibmi_store_record_count(sa);
+                cb = ibmi_store_record_count(sb);
+                if (ca != cb) {
+                    printf("DIFF pf %s/%s: record_count native_so=%" PRIu64 " vs ppcrun=%" PRIu64 "\n",
+                           lib_name, de->d_name, ca, cb);
+                    diffs++;
+                } else {
+                    const IbmiStoreLayout *la = ibmi_store_layout(sa);
+                    uint32_t rlen = la ? la->record_length : 0u;
+                    uint8_t *ra = rlen ? (uint8_t *)malloc(rlen) : NULL;
+                    uint8_t *rb = rlen ? (uint8_t *)malloc(rlen) : NULL;
+                    for (r = 0u; r < ca && ra && rb; r++) {
+                        IbmiStoreStatus sta = ibmi_store_read(sa, ra, rlen, NULL);
+                        IbmiStoreStatus stb = ibmi_store_read(sb, rb, rlen, NULL);
+                        if (sta != stb || (sta == IBMI_STORE_OK && memcmp(ra, rb, rlen) != 0)) {
+                            printf("DIFF pf %s/%s row %" PRIu64 ": record bytes differ (len=%u)\n",
+                                   lib_name, de->d_name, r + 1u, rlen);
+                            diffs++;
+                            break;
+                        }
+                    }
+                    free(ra);
+                    free(rb);
+                }
+                ibmi_store_close(sa);
+                ibmi_store_close(sb);
+            } else if (nl > 7u && strcmp(de->d_name + nl - 7u, ".dtaara") == 0) {
+                FILE *fa = fopen(pa, "rb");
+                FILE *fb = fopen(pb, "rb");
+                if (fa != NULL && fb == NULL) {
+                    printf("DIFF dtaara %s/%s: present in native_so, missing in ppcrun\n",
+                           lib_name, de->d_name);
+                    diffs++;
+                } else if (fa != NULL && fb != NULL) {
+                    char ba[4096], bb[4096];
+                    size_t na = fread(ba, 1u, sizeof(ba), fa);
+                    size_t nb = fread(bb, 1u, sizeof(bb), fb);
+                    if (na != nb || memcmp(ba, bb, na) != 0) {
+                        printf("DIFF dtaara %s/%s: bytes differ (native_so=%zuB vs ppcrun=%zuB)\n",
+                               lib_name, de->d_name, na, nb);
+                        diffs++;
+                    }
+                }
+                if (fa) fclose(fa);
+                if (fb) fclose(fb);
+            }
+        }
+        closedir(d);
+    }
+    d = opendir(dir_b);
+    if (d != NULL) {
+        while ((de = readdir(d)) != NULL) {
+            size_t nl = strlen(de->d_name);
+            char pa[1024], pb[1024];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (snprintf(pa, sizeof(pa), "%s/%s", dir_a, de->d_name) >= (int)sizeof(pa)
+                    || snprintf(pb, sizeof(pb), "%s/%s", dir_b, de->d_name) >= (int)sizeof(pb)) {
+                continue;
+            }
+            if (diff_is_store_dir(pb) && !diff_is_store_dir(pa)) {
+                printf("DIFF pf %s/%s: missing in native_so, present in ppcrun\n",
+                       lib_name, de->d_name);
+                diffs++;
+            } else if (nl > 7u && strcmp(de->d_name + nl - 7u, ".dtaara") == 0
+                    && access(pa, F_OK) != 0) {
+                printf("DIFF dtaara %s/%s: missing in native_so, present in ppcrun\n",
+                       lib_name, de->d_name);
+                diffs++;
+            }
+        }
+        closedir(d);
+    }
+    return diffs;
+}
+
+static void diff_print_hex(const uint8_t *buf, size_t len)
+{
+    size_t i;
+    for (i = 0u; i < len; i++) printf("%02x", (unsigned)buf[i]);
+}
+
+static int cmd_diff(int argc, char **argv)
+{
+    const char *libs[32];
+    size_t n_libs = 0u;
+    const char *curlib = NULL;
+    const char *user = "QUSER";
+    const char *timestamp = "2026-01-15-12.00.00.000000";
+    const char *ppcrun_opt = NULL;
+    const char *ref_json_path = NULL;
+    const char *pgm_spec = NULL;
+    const char *arg_specs[IBMILIB_CALL_MAX_ARGS];
+    size_t n_args = 0u;
+    char ppcrun_buf[512];
+    char lib_names[32][32];
+    char lib_src_paths[32][512];
+    int lib_is_dir[32];
+    char tmp_so[512], tmp_ppc[512];
+    char so_lib_specs[32][600], ppc_lib_specs[32][600];
+    uint8_t *args_so_buf[IBMILIB_CALL_MAX_ARGS];
+    uint8_t *args_ppc_buf[IBMILIB_CALL_MAX_ARGS];
+    int arg_is_str[IBMILIB_CALL_MAX_ARGS];
+    IbmiCallArg cargs_so[IBMILIB_CALL_MAX_ARGS];
+    IbmiCallArg cargs_ppc[IBMILIB_CALL_MAX_ARGS];
+    IbmiJob job_so, job_ppc;
+    char lib_buf[64], pgm_buf[256];
+    const char *lib_hint = NULL, *pgm_name = NULL;
+    char err_so[512], err_ppc[512];
+    int rc_so = -1, rc_ppc = -1;
+    int diffs = 0, i, exit_rc = 1;
+    size_t k;
+    const char *tmp_base = getenv("TMPDIR");
+
+    memset(args_so_buf, 0, sizeof(args_so_buf));
+    memset(args_ppc_buf, 0, sizeof(args_ppc_buf));
+    memset(arg_is_str, 0, sizeof(arg_is_str));
+    memset(cargs_so, 0, sizeof(cargs_so));
+    memset(cargs_ppc, 0, sizeof(cargs_ppc));
+    memset(lib_is_dir, 0, sizeof(lib_is_dir));
+    tmp_so[0] = '\0';
+    tmp_ppc[0] = '\0';
+    if (tmp_base == NULL || tmp_base[0] == '\0') tmp_base = "/tmp";
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
+            if (n_libs >= 32u) { fprintf(stderr, "ibmilib diff: too many --lib entries\n"); return 2; }
+            libs[n_libs++] = argv[++i];
+        } else if (strcmp(argv[i], "--curlib") == 0 && i + 1 < argc) {
+            curlib = argv[++i];
+        } else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) {
+            user = argv[++i];
+        } else if (strcmp(argv[i], "--timestamp") == 0 && i + 1 < argc) {
+            timestamp = argv[++i];
+        } else if (strcmp(argv[i], "--ppcrun") == 0 && i + 1 < argc) {
+            ppcrun_opt = argv[++i];
+        } else if (strcmp(argv[i], "--ref") == 0 && i + 1 < argc) {
+            ref_json_path = argv[++i];
+        } else if (strcmp(argv[i], "--arg") == 0 && i + 1 < argc) {
+            if (n_args >= IBMILIB_CALL_MAX_ARGS) { fprintf(stderr, "ibmilib diff: too many --arg entries\n"); return 2; }
+            arg_specs[n_args++] = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "ibmilib diff: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else if (pgm_spec == NULL) {
+            pgm_spec = argv[i];
+        } else {
+            fprintf(stderr, "ibmilib diff: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (pgm_spec == NULL || n_libs == 0u) {
+        fprintf(stderr, "usage: ibmilib diff --lib LIB=DIR [--curlib LIB] [--ppcrun PATH] "
+                "[--timestamp ISO26] [--ref SNAPSHOT.json] [--arg HEX|str:TEXT|@FILE]* [LIB/]PGM\n");
+        return 2;
+    }
+
+    resolve_default_ppcrun(ppcrun_opt, ppcrun_buf, sizeof(ppcrun_buf));
+    if (ppcrun_buf[0] == '\0' || access(ppcrun_buf, X_OK) != 0) {
+        fprintf(stderr, "ibmilib diff: ppcrun executable not found (pass --ppcrun PATH)\n");
+        return 2;
+    }
+
+    for (k = 0u; k < n_args; k++) {
+        size_t alen = 0u;
+        err_so[0] = '\0';
+        if (parse_call_arg_spec(arg_specs[k], &args_so_buf[k], &alen, err_so, sizeof(err_so)) != 0) {
+            fprintf(stderr, "ibmilib diff: %s\n", err_so);
+            goto cleanup;
+        }
+        args_ppc_buf[k] = (uint8_t *)malloc(alen > 0u ? alen : 1u);
+        if (args_ppc_buf[k] == NULL) goto cleanup;
+        arg_is_str[k] = (strncmp(arg_specs[k], "str:", 4u) == 0) ? 1 : 0;
+        if (alen > 0u) {
+            if (arg_is_str[k]) {
+                size_t bi;
+                for (bi = 0u; bi < alen; bi++) {
+                    uint8_t eb = ibmi_latin1_to_cp037[args_so_buf[k][bi]];
+                    args_ppc_buf[k][bi] = eb ? eb : 0x40u;
+                }
+            } else {
+                memcpy(args_ppc_buf[k], args_so_buf[k], alen);
+            }
+        }
+        cargs_so[k].ptr = args_so_buf[k];   cargs_so[k].size = alen;  cargs_so[k].flags = IBMI_ARG_INOUT;
+        cargs_ppc[k].ptr = args_ppc_buf[k]; cargs_ppc[k].size = alen; cargs_ppc[k].flags = IBMI_ARG_INOUT;
+    }
+
+    snprintf(tmp_so, sizeof(tmp_so), "%s/ibmilib_diff_so_XXXXXX", tmp_base);
+    snprintf(tmp_ppc, sizeof(tmp_ppc), "%s/ibmilib_diff_ppc_XXXXXX", tmp_base);
+    if (mkdtemp(tmp_so) == NULL || mkdtemp(tmp_ppc) == NULL) {
+        fprintf(stderr, "ibmilib diff: mkdtemp failed: %s\n", strerror(errno));
+        goto cleanup;
+    }
+
+    for (k = 0u; k < n_libs; k++) {
+        const char *eq = strchr(libs[k], '=');
+        struct stat st;
+        if (eq == NULL || eq == libs[k] || eq[1] == '\0') {
+            fprintf(stderr, "ibmilib diff: --lib must be LIB=DIR|SAVF (got '%s')\n", libs[k]);
+            exit_rc = 2;
+            goto cleanup;
+        }
+        snprintf(lib_names[k], sizeof(lib_names[k]), "%.*s", (int)(eq - libs[k]), libs[k]);
+        snprintf(lib_src_paths[k], sizeof(lib_src_paths[k]), "%s", eq + 1);
+        if (stat(lib_src_paths[k], &st) == 0 && S_ISDIR(st.st_mode)) {
+            char dst_a[640], dst_b[640];
+            lib_is_dir[k] = 1;
+            if (snprintf(dst_a, sizeof(dst_a), "%s/%s", tmp_so, lib_names[k]) >= (int)sizeof(dst_a)
+                    || snprintf(dst_b, sizeof(dst_b), "%s/%s", tmp_ppc, lib_names[k]) >= (int)sizeof(dst_b)
+                    || diff_copy_tree(lib_src_paths[k], dst_a, 0) != 0
+                    || diff_copy_tree(lib_src_paths[k], dst_b, 0) != 0) {
+                fprintf(stderr, "ibmilib diff: failed copying library '%s'\n", lib_src_paths[k]);
+                goto cleanup;
+            }
+            if (snprintf(so_lib_specs[k], sizeof(so_lib_specs[k]), "%s=%s", lib_names[k], dst_a) >= (int)sizeof(so_lib_specs[k])
+                    || snprintf(ppc_lib_specs[k], sizeof(ppc_lib_specs[k]), "%s=%s", lib_names[k], dst_b) >= (int)sizeof(ppc_lib_specs[k])) {
+                fprintf(stderr, "ibmilib diff: library path too long\n");
+                goto cleanup;
+            }
+        } else {
+            if (snprintf(so_lib_specs[k], sizeof(so_lib_specs[k]), "%s=%s", lib_names[k], lib_src_paths[k]) >= (int)sizeof(so_lib_specs[k])
+                    || snprintf(ppc_lib_specs[k], sizeof(ppc_lib_specs[k]), "%s=%s", lib_names[k], lib_src_paths[k]) >= (int)sizeof(ppc_lib_specs[k])) {
+                fprintf(stderr, "ibmilib diff: library path too long\n");
+                goto cleanup;
+            }
+        }
+    }
+
+    {
+        const char *slash = strchr(pgm_spec, '/');
+        if (slash != NULL && slash != pgm_spec && slash[1] != '\0') {
+            size_t ll = (size_t)(slash - pgm_spec);
+            if (ll >= sizeof(lib_buf)) ll = sizeof(lib_buf) - 1u;
+            memcpy(lib_buf, pgm_spec, ll);
+            lib_buf[ll] = '\0';
+            snprintf(pgm_buf, sizeof(pgm_buf), "%s", slash + 1);
+            lib_hint = lib_buf;
+            pgm_name = pgm_buf;
+        } else {
+            pgm_name = pgm_spec;
+        }
+    }
+
+    ibmi_job_init(&job_so);
+    ibmi_job_set_user(&job_so, user);
+    ibmi_job_set_timestamp(&job_so, timestamp);
+    for (k = 0u; k < n_libs; k++) {
+        if (ibmi_job_add_lib(&job_so, so_lib_specs[k], err_so, sizeof(err_so)) != 0) {
+            fprintf(stderr, "ibmilib diff (native .so): %s\n", err_so);
+            ibmi_job_free(&job_so);
+            goto cleanup;
+        }
+    }
+    ibmi_job_set_curlib(&job_so, curlib ? curlib : lib_names[0]);
+    err_so[0] = '\0';
+    rc_so = ibmi_job_call_native(&job_so, lib_hint, pgm_name,
+                                 n_args > 0u ? cargs_so : NULL, n_args,
+                                 err_so, sizeof(err_so));
+    ibmi_job_free(&job_so);
+
+    ibmi_job_init(&job_ppc);
+    ibmi_job_set_user(&job_ppc, user);
+    ibmi_job_set_timestamp(&job_ppc, timestamp);
+    ibmi_job_set_ppcrun(&job_ppc, ppcrun_buf);
+    for (k = 0u; k < n_libs; k++) {
+        if (lib_is_dir[k]) {
+            char lib_dir[640];
+            if (snprintf(lib_dir, sizeof(lib_dir), "%s/%s", tmp_ppc, lib_names[k]) < (int)sizeof(lib_dir)) {
+                diff_unlink_pgm_so_ci(lib_dir, pgm_name);
+            }
+        }
+        if (ibmi_job_add_lib(&job_ppc, ppc_lib_specs[k], err_ppc, sizeof(err_ppc)) != 0) {
+            fprintf(stderr, "ibmilib diff (ppcrun): %s\n", err_ppc);
+            ibmi_job_free(&job_ppc);
+            goto cleanup;
+        }
+    }
+    ibmi_job_set_curlib(&job_ppc, curlib ? curlib : lib_names[0]);
+    err_ppc[0] = '\0';
+    rc_ppc = ibmi_job_call_native(&job_ppc, lib_hint, pgm_name,
+                                  n_args > 0u ? cargs_ppc : NULL, n_args,
+                                  err_ppc, sizeof(err_ppc));
+    ibmi_job_free(&job_ppc);
+    if (rc_ppc == 0) {
+        for (k = 0u; k < n_args; k++) {
+            if (arg_is_str[k] && cargs_ppc[k].size > 0u && args_ppc_buf[k] != NULL) {
+                size_t bi;
+                for (bi = 0u; bi < cargs_ppc[k].size; bi++) {
+                    uint32_t cp = ibmi_cp037[args_ppc_buf[k][bi]];
+                    args_ppc_buf[k][bi] = (cp >= 0x20u && cp <= 0x7Eu) ? (uint8_t)cp : (uint8_t)' ';
+                }
+            }
+        }
+    }
+
+    if (rc_so != 0 || rc_ppc != 0) {
+        if ((rc_so == 0) != (rc_ppc == 0)) {
+            printf("DIFF rc: native_so=%d (%s) vs ppcrun=%d (%s)\n",
+                   rc_so, err_so, rc_ppc, err_ppc);
+        } else {
+            printf("DIFF rc: both engines failed (native_so=%d: %s | ppcrun=%d: %s)\n",
+                   rc_so, err_so, rc_ppc, err_ppc);
+        }
+        diffs++;
+    }
+    for (k = 0u; k < n_args; k++) {
+        if (cargs_so[k].size != cargs_ppc[k].size
+                || (cargs_so[k].size > 0u
+                    && memcmp(args_so_buf[k], args_ppc_buf[k], cargs_so[k].size) != 0)) {
+            printf("DIFF arg[%zu]:\n  native_so=", k);
+            diff_print_hex(args_so_buf[k], cargs_so[k].size);
+            printf("\n  ppcrun   =");
+            diff_print_hex(args_ppc_buf[k], cargs_ppc[k].size);
+            putchar('\n');
+            diffs++;
+        }
+    }
+    for (k = 0u; k < n_libs; k++) {
+        if (lib_is_dir[k]) {
+            char da[640], db[640];
+            if (snprintf(da, sizeof(da), "%s/%s", tmp_so, lib_names[k]) < (int)sizeof(da)
+                    && snprintf(db, sizeof(db), "%s/%s", tmp_ppc, lib_names[k]) < (int)sizeof(db)) {
+                diffs += diff_compare_pf_dirs(lib_names[k], da, db);
+            }
+        }
+    }
+
+    if (ref_json_path != NULL && ref_json_path[0] != '\0') {
+        FILE *rfp = fopen(ref_json_path, "rb");
+        if (rfp == NULL) {
+            printf("DIFF ref: cannot open %s: %s\n", ref_json_path, strerror(errno));
+            diffs++;
+        } else {
+            char jerr[256];
+            char *jbuf = NULL;
+            long rsz;
+            if (fseek(rfp, 0, SEEK_END) == 0 && (rsz = ftell(rfp)) >= 0 && rsz <= 1024 * 1024) {
+                rewind(rfp);
+                jbuf = (char *)malloc((size_t)rsz + 1u);
+                if (jbuf != NULL) {
+                    size_t rn = fread(jbuf, 1u, (size_t)rsz, rfp);
+                    jbuf[rn] = '\0';
+                    Json *ref = json_parse(jbuf, rn, jerr, sizeof(jerr));
+                    if (ref == NULL) {
+                        printf("DIFF ref: cannot parse %s: %s\n", ref_json_path, jerr);
+                        diffs++;
+                    } else {
+                        const Json *jrc = json_object_get(ref, "rc");
+                        const Json *jargs = json_object_get(ref, "args");
+                        if (jrc != NULL && json_type(jrc) == JSON_NUMBER) {
+                            int want_ok = (json_number(jrc) == 0);
+                            if ((rc_so == 0) != want_ok || (rc_ppc == 0) != want_ok) {
+                                printf("DIFF ref rc: expected=%" PRId64 " native_so=%d ppcrun=%d\n",
+                                       json_number(jrc), rc_so, rc_ppc);
+                                diffs++;
+                            }
+                        }
+                        if (jargs != NULL && json_type(jargs) == JSON_ARRAY) {
+                            size_t acnt = json_array_size(jargs);
+                            for (k = 0u; k < acnt && k < n_args; k++) {
+                                const Json *it = json_array_get(jargs, k);
+                                if (it != NULL && json_type(it) == JSON_STRING) {
+                                    uint8_t *rb = NULL;
+                                    size_t rl = 0u;
+                                    if (parse_call_arg_spec(json_string(it), &rb, &rl, jerr, sizeof(jerr)) == 0) {
+                                        if (rl != cargs_so[k].size || memcmp(rb, args_so_buf[k], rl) != 0) {
+                                            printf("DIFF ref arg[%zu] vs native_so\n", k);
+                                            diffs++;
+                                        }
+                                        if (rl != cargs_ppc[k].size || memcmp(rb, args_ppc_buf[k], rl) != 0) {
+                                            printf("DIFF ref arg[%zu] vs ppcrun\n", k);
+                                            diffs++;
+                                        }
+                                        free(rb);
+                                    }
+                                }
+                            }
+                        }
+                        json_free(ref);
+                    }
+                    free(jbuf);
+                }
+            }
+            fclose(rfp);
+        }
+    }
+
+    if (diffs == 0) {
+        printf("DIFF PASS: %s (rc_so=%d rc_ppc=%d args=%zu timestamp=%s)\n",
+               pgm_spec, rc_so, rc_ppc, n_args, timestamp);
+        exit_rc = 0;
+    } else {
+        printf("DIFF FAIL: %s (%d difference(s))\n", pgm_spec, diffs);
+        exit_rc = 1;
+    }
+
+cleanup:
+    if (tmp_so[0] != '\0') diff_rm_tree(tmp_so, 0);
+    if (tmp_ppc[0] != '\0') diff_rm_tree(tmp_ppc, 0);
+    for (k = 0u; k < IBMILIB_CALL_MAX_ARGS; k++) {
+        free(args_so_buf[k]);
+        free(args_ppc_buf[k]);
+    }
+    return exit_rc;
+}
+
 static const IbmiLibCmdSpec ibmilib_commands[] = {
     { "rstlib", "ibmilib rstlib <savf> <dest_dir>",                        cmd_rstlib },
     { "wrkobj", "ibmilib wrkobj <lib_dir_or_savf>",                        cmd_wrkobj },
     { "runsql", "ibmilib runsql <lib_dir> <sql_file>",                     cmd_runsql },
     { "pgload", "ibmilib pgload <conninfo> <schema> <lib_dir_or_savf>",    cmd_pgload },
     { "cl",     "ibmilib cl [--src-root <dir>] [--pg <conninfo>] [--pg-schema <schema>] <lib_dir> \"<CL COMMAND>\"", cmd_cl },
-    { "call",   "ibmilib call --lib LIB=DIR [--curlib LIB] [LIB/]PGM [--arg HEX|str:TEXT|@FILE]* [--print-args]", cmd_call },
+    { "call",   "ibmilib call --lib LIB=DIR [--curlib LIB] [--ppcrun PATH] [LIB/]PGM [--arg HEX|str:TEXT|@FILE]* [--print-args]", cmd_call },
+    { "diff",   "ibmilib diff --lib LIB=DIR [--curlib LIB] [--ppcrun PATH] [--timestamp ISO26] [--ref SNAPSHOT.json] [--arg HEX|str:TEXT|@FILE]* [LIB/]PGM", cmd_diff },
 };
 
 int main(int argc, char **argv)
 {
     size_t i;
+
+    g_argv0 = (argc > 0) ? argv[0] : NULL;
 
     if (argc < 2) {
         print_usage(stderr);

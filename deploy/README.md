@@ -31,7 +31,8 @@ Both Kustomize and Helm default to the `prod` (`runtime-prod`) image tag.
    ```sh
    kubectl create namespace ibmi-runtime
    kubectl -n ibmi-runtime create secret generic ibmi-runtime-pg \
-     --from-literal='IBMI_PG_CONNINFO=host=pg.internal port=5432 dbname=ibmi user=ibmi_app password=<secret> sslmode=require'
+     --from-literal='IBMI_PG_CONNINFO=host=pg.internal port=5432 dbname=ibmi user=ibmi_app password=<secret> sslmode=require' \
+     --from-literal="IBMI_API_TOKEN=$(openssl rand -hex 24)"
    ```
 
 ## Option 1: Kustomize (`deploy/k8s/`)

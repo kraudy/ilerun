@@ -153,6 +153,9 @@ struct IbmiJob {
 
     IbmiJobLoadedSo loaded_sos[IBMI_JOB_MAX_LOADED_SOS];
     size_t loaded_so_count;
+    IbmiJobLoadedSo *extra_loaded_sos;
+    size_t extra_loaded_so_count;
+    size_t extra_loaded_so_cap;
 
     IbmiActGrp actgrps[IBMI_JOB_MAX_ACTGRPS];
     size_t actgrp_count;
@@ -164,6 +167,12 @@ struct IbmiJob {
     uint32_t next_override_seq;
 
     IbmiCmtCtl job_cmtctl;
+
+    int disallow_raw_paths; /* non-zero in networked daemons: block '/' raw dlopen bypass */
+    int timestamp_explicit; /* non-zero when ibmi_job_set_timestamp() pinned the clock */
+    int last_unhandled_err; /* unhandled exception status propagated from *SRVPGM export */
+    uint8_t lda[1024];      /* per-job *LDA (Local Data Area, 1024 bytes, EBCDIC blanks) */
+    char ppcrun_path[512];  /* optional ppcrun executable for cross-engine *PGM calls */
 };
 
 void ibmi_job_init(IbmiJob *job);
@@ -185,6 +194,7 @@ void ibmi_job_set_curlib(IbmiJob *job, const char *curlib);
 void ibmi_job_set_timestamp(IbmiJob *job, const char *iso_timestamp);
 void ibmi_job_set_spool_dir(IbmiJob *job, const char *dir);
 void ibmi_job_set_jobq_dir(IbmiJob *job, const char *dir);
+void ibmi_job_set_ppcrun(IbmiJob *job, const char *ppcrun_path);
 
 /* Per-job isolated QTEMP helpers (zero process-global mutable state).
  * - ibmi_job_ensure_qtemp_dir: lazily allocates a private 0700 temp directory
@@ -222,12 +232,28 @@ int ibmi_job_close_file(IbmiJob *job, IbmiStoreHandle *handle);
 IbmiStoreHandle *ibmi_job_find_open_file(const IbmiJob *job,
                                          const char *file_name);
 
+/* Suspend/resume all open local IbmiStoreHandles (flushing dirty FRCRATIO(*NONE)
+ * buffers and releasing flock) around same-job child CALL / QCMDEXC / local SQL. */
+void ibmi_job_suspend_local_files(IbmiJob *job);
+void ibmi_job_resume_local_files(IbmiJob *job);
+
 /* Check whether a native Linux <NAME>.pgm.so exists in job->libl.
  * Returns 0 if found (path_out populated when non-NULL), 1 if not found, -1 on error. */
 int ibmi_job_resolve_native(const IbmiJob *job, const char *lib_hint,
                             const char *pgm_name,
                             char *path_out, size_t path_cap,
                             char *err, size_t err_size);
+
+/* Resolve a program across *LIBL in strict library order, checking both
+ * native Linux <NAME>.pgm.so (*is_native_so_out = 1) and PowerPC-AS *PGM
+ * (*is_native_so_out = 0) per library slot.
+ * Returns 0 if found, 1 if not found, -1 on error. */
+int ibmi_job_resolve_program_kind(const IbmiJob *job, const char *lib_hint,
+                                  const char *pgm_name,
+                                  int *is_native_so_out,
+                                  char *lib_found, size_t lib_found_cap,
+                                  char *path_out, size_t path_cap,
+                                  char *err, size_t err_size);
 
 /* Resolve <NAME>.pgm.so via *LIBL (or direct .so path), load with dlopen(),
  * look up `ibmi_pgm_main`, and invoke it cleanly with (job, args, n_args).

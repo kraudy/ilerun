@@ -18,12 +18,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -205,6 +208,9 @@ static void reclaim_actgrp_slot(IbmiJob *job, IbmiActGrp *ag)
 
 void ibmi_job_init(IbmiJob *job)
 {
+    struct timespec ts;
+    struct tm tm_utc;
+
     if (job == NULL) {
         return;
     }
@@ -213,9 +219,30 @@ void ibmi_job_init(IbmiJob *job)
     ibmi_msgq_init(&job->msgq);
     job->storage_backend = IBMI_BACKEND_LOCAL;
     snprintf(job->user, sizeof(job->user), "%s", "QUSER");
-    snprintf(job->iso_timestamp, sizeof(job->iso_timestamp), "%s",
-             "2026-01-01-00.00.00.000000");
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0
+            && gmtime_r(&ts.tv_sec, &tm_utc) != NULL) {
+        char tsbuf[64];
+        long usec = ts.tv_nsec / 1000L;
+        if (usec < 0L) usec = 0L;
+        if (usec > 999999L) usec = 999999L;
+        snprintf(tsbuf, sizeof(tsbuf),
+                 "%04u-%02u-%02u-%02u.%02u.%02u.%06ld",
+                 (unsigned)(tm_utc.tm_year + 1900) % 10000u,
+                 (unsigned)(tm_utc.tm_mon + 1) % 100u,
+                 (unsigned)tm_utc.tm_mday % 100u,
+                 (unsigned)tm_utc.tm_hour % 100u,
+                 (unsigned)tm_utc.tm_min % 100u,
+                 (unsigned)tm_utc.tm_sec % 100u,
+                 usec);
+        memcpy(job->iso_timestamp, tsbuf, 26u);
+        job->iso_timestamp[26] = '\0';
+    } else {
+        snprintf(job->iso_timestamp, sizeof(job->iso_timestamp), "%s",
+                 "2026-01-01-00.00.00.000000");
+    }
+    job->timestamp_explicit = 0;
     job->ccsid = 37u;
+    memset(job->lda, 0x40, sizeof(job->lda));
 
     job->actgrps[0].id = 1u;
     snprintf(job->actgrps[0].name, sizeof(job->actgrps[0].name), "%s",
@@ -342,6 +369,17 @@ void ibmi_job_free(IbmiJob *job)
         }
     }
     job->loaded_so_count = 0;
+    for (i = 0; i < job->extra_loaded_so_count; i++) {
+        if (job->extra_loaded_sos[i].dl_handle != NULL) {
+            (void)dlclose(job->extra_loaded_sos[i].dl_handle);
+            job->extra_loaded_sos[i].dl_handle = NULL;
+            job->extra_loaded_sos[i].entry = NULL;
+        }
+    }
+    free(job->extra_loaded_sos);
+    job->extra_loaded_sos = NULL;
+    job->extra_loaded_so_count = 0u;
+    job->extra_loaded_so_cap = 0u;
 
     ibmi_libl_free(&job->libl);
     job->pg = NULL;
@@ -405,9 +443,10 @@ void ibmi_job_set_curlib(IbmiJob *job, const char *curlib)
 
 void ibmi_job_set_timestamp(IbmiJob *job, const char *iso_timestamp)
 {
-    if (job != NULL && iso_timestamp != NULL) {
+    if (job != NULL && iso_timestamp != NULL && iso_timestamp[0] != '\0') {
         snprintf(job->iso_timestamp, sizeof(job->iso_timestamp), "%s",
                  iso_timestamp);
+        job->timestamp_explicit = 1;
     }
 }
 
@@ -432,6 +471,18 @@ void ibmi_job_set_jobq_dir(IbmiJob *job, const char *dir)
         snprintf(job->jobq_dir, sizeof(job->jobq_dir), "%s", dir);
     } else {
         job->jobq_dir[0] = '\0';
+    }
+}
+
+void ibmi_job_set_ppcrun(IbmiJob *job, const char *ppcrun_path)
+{
+    if (job == NULL) {
+        return;
+    }
+    if (ppcrun_path != NULL && ppcrun_path[0] != '\0') {
+        snprintf(job->ppcrun_path, sizeof(job->ppcrun_path), "%s", ppcrun_path);
+    } else {
+        job->ppcrun_path[0] = '\0';
     }
 }
 
@@ -774,6 +825,11 @@ int ibmi_job_resolve_native(const IbmiJob *job, const char *lib_hint,
     }
     if (strchr(pgm_name, '/') != NULL) {
         struct stat st;
+        if (job->disallow_raw_paths) {
+            seterr(err, err_size,
+                   "job: direct filesystem paths are disabled for native CALL");
+            return -1;
+        }
         if (stat(pgm_name, &st) == 0 && S_ISREG(st.st_mode)) {
             if (path_out != NULL && path_cap > 0) {
                 if (snprintf(path_out, path_cap, "%s", pgm_name)
@@ -799,6 +855,430 @@ int ibmi_job_resolve_native(const IbmiJob *job, const char *lib_hint,
     return rc;
 }
 
+int ibmi_job_resolve_program_kind(const IbmiJob *job, const char *lib_hint,
+                                  const char *pgm_name,
+                                  int *is_native_so_out,
+                                  char *lib_found, size_t lib_found_cap,
+                                  char *path_out, size_t path_cap,
+                                  char *err, size_t err_size)
+{
+    const char *eff_lib = lib_hint;
+    size_t i;
+    int explicit_lib;
+
+    if (is_native_so_out != NULL) *is_native_so_out = 1;
+    if (lib_found != NULL && lib_found_cap > 0u) lib_found[0] = '\0';
+    if (path_out != NULL && path_cap > 0u) path_out[0] = '\0';
+    if (job == NULL || pgm_name == NULL || pgm_name[0] == '\0') {
+        seterr(err, err_size, "job: invalid arguments to resolve_program_kind");
+        return -1;
+    }
+    if (strchr(pgm_name, '/') != NULL) {
+        int rc = ibmi_job_resolve_native(job, lib_hint, pgm_name,
+                                         path_out, path_cap, err, err_size);
+        if (rc == 0 && is_native_so_out != NULL) *is_native_so_out = 1;
+        return rc;
+    }
+    if (eff_lib != NULL && eq_ci(eff_lib, "*CURLIB")) {
+        eff_lib = job->curlib[0] != '\0' ? job->curlib : NULL;
+    }
+    explicit_lib = (eff_lib != NULL && eff_lib[0] != '\0' && !eq_ci(eff_lib, "*LIBL"));
+
+    for (i = 0u; i < job->libl.count; i++) {
+        IbmiLibList one;
+        char cand_path[512];
+        char cand_lib[32];
+        int r_so, r_pgm;
+        const IbmiLibEntry *e = &job->libl.entries[i];
+        if (explicit_lib) {
+            if (e->name[0] == '\0' || !eq_ci(e->name, eff_lib)) {
+                continue;
+            }
+        }
+        memset(&one, 0, sizeof(one));
+        one.entries[0] = *e;
+        one.count = 1u;
+        cand_path[0] = '\0';
+        cand_lib[0] = '\0';
+        r_so = ibmi_libl_resolve_path(&one, explicit_lib ? eff_lib : NULL, pgm_name,
+                                      IBMI_RESOLVE_PGM_SO, cand_lib, sizeof(cand_lib),
+                                      cand_path, sizeof(cand_path), NULL, 0u);
+        if (r_so == 0) {
+            if (is_native_so_out != NULL) *is_native_so_out = 1;
+            if (lib_found != NULL && lib_found_cap > 0u) {
+                snprintf(lib_found, lib_found_cap, "%s", cand_lib[0] ? cand_lib : e->name);
+            }
+            if (path_out != NULL && path_cap > 0u) {
+                snprintf(path_out, path_cap, "%s", cand_path);
+            }
+            return 0;
+        }
+        cand_path[0] = '\0';
+        cand_lib[0] = '\0';
+        r_pgm = ibmi_libl_resolve_path(&one, explicit_lib ? eff_lib : NULL, pgm_name,
+                                       IBMI_RESOLVE_PGM, cand_lib, sizeof(cand_lib),
+                                       cand_path, sizeof(cand_path), NULL, 0u);
+        if (r_pgm != 0 && e->kind == IBMI_LIB_SAVF) {
+            uint8_t *savf_data = NULL;
+            size_t savf_sz = 0u;
+            r_pgm = ibmi_libl_load_object(&one, explicit_lib ? eff_lib : NULL, pgm_name,
+                                          IBMI_RESOLVE_PGM, &savf_data, &savf_sz,
+                                          cand_lib, sizeof(cand_lib),
+                                          cand_path, sizeof(cand_path), NULL, 0u);
+            if (e->savf == NULL && one.entries[0].savf != NULL) {
+                ibmi_savf_free(one.entries[0].savf);
+                free(one.entries[0].savf);
+            }
+            free(savf_data);
+        }
+        if (r_pgm == 0) {
+            if (is_native_so_out != NULL) *is_native_so_out = 0;
+            if (lib_found != NULL && lib_found_cap > 0u) {
+                snprintf(lib_found, lib_found_cap, "%s", cand_lib[0] ? cand_lib : e->name);
+            }
+            if (path_out != NULL && path_cap > 0u) {
+                snprintf(path_out, path_cap, "%s", cand_path);
+            }
+            return 0;
+        }
+    }
+    if (explicit_lib) {
+        for (i = 0u; i < job->libl.count; i++) {
+            IbmiLibList one;
+            char cand_path[512];
+            const IbmiLibEntry *e = &job->libl.entries[i];
+            if (e->name[0] != '\0') continue;
+            memset(&one, 0, sizeof(one));
+            one.entries[0] = *e;
+            one.count = 1u;
+            cand_path[0] = '\0';
+            if (ibmi_libl_resolve_path(&one, eff_lib, pgm_name, IBMI_RESOLVE_PGM_SO,
+                                       NULL, 0u, cand_path, sizeof(cand_path), NULL, 0u) == 0) {
+                if (is_native_so_out != NULL) *is_native_so_out = 1;
+                if (lib_found != NULL && lib_found_cap > 0u) snprintf(lib_found, lib_found_cap, "%s", eff_lib);
+                if (path_out != NULL && path_cap > 0u) snprintf(path_out, path_cap, "%s", cand_path);
+                return 0;
+            }
+            if (ibmi_libl_resolve_path(&one, eff_lib, pgm_name, IBMI_RESOLVE_PGM,
+                                       NULL, 0u, cand_path, sizeof(cand_path), NULL, 0u) == 0) {
+                if (is_native_so_out != NULL) *is_native_so_out = 0;
+                if (lib_found != NULL && lib_found_cap > 0u) snprintf(lib_found, lib_found_cap, "%s", eff_lib);
+                if (path_out != NULL && path_cap > 0u) snprintf(path_out, path_cap, "%s", cand_path);
+                return 0;
+            }
+            if (e->kind == IBMI_LIB_SAVF) {
+                uint8_t *savf_data = NULL;
+                size_t savf_sz = 0u;
+                int s_rc = ibmi_libl_load_object(&one, eff_lib, pgm_name, IBMI_RESOLVE_PGM,
+                                                 &savf_data, &savf_sz, NULL, 0u,
+                                                 cand_path, sizeof(cand_path), NULL, 0u);
+                if (e->savf == NULL && one.entries[0].savf != NULL) {
+                    ibmi_savf_free(one.entries[0].savf);
+                    free(one.entries[0].savf);
+                }
+                free(savf_data);
+                if (s_rc == 0) {
+                    if (is_native_so_out != NULL) *is_native_so_out = 0;
+                    if (lib_found != NULL && lib_found_cap > 0u) snprintf(lib_found, lib_found_cap, "%s", eff_lib);
+                    if (path_out != NULL && path_cap > 0u) snprintf(path_out, path_cap, "%s", cand_path);
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int job_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int job_call_via_external_runner(IbmiJob *job, const char *lib_found,
+                                        const char *pgm_name,
+                                        IbmiCallArg *args, size_t n_args,
+                                        char *err, size_t err_size)
+{
+    static const char hex_digits[] = "0123456789abcdef";
+    char *argv[256];
+    char *allocs[128];
+    size_t arg_map[128];
+    size_t argc = 0u, n_allocs = 0u, n_sent = 0u, i;
+    char target_buf[96];
+    int pipefd[2] = { -1, -1 };
+    pid_t pid;
+    int status = 0;
+    char *out_buf = NULL;
+    size_t out_len = 0u, out_cap = 0u;
+    int rc = -1;
+    int timed_out = 0;
+    IbmiSafeSpawn sp;
+    int sp_ready = 0;
+    struct timespec start_ts;
+
+    memset(&sp, 0, sizeof(sp));
+    if (job->ppcrun_path[0] == '\0' || access(job->ppcrun_path, X_OK) != 0) {
+        seterr(err, err_size, "job: native *PGM '%s' requires executable runner '%s'",
+               pgm_name, job->ppcrun_path[0] ? job->ppcrun_path : "(unset)");
+        return -1;
+    }
+    if (ibmi_safe_spawn_prepare(job->ppcrun_path, &sp) != 0) {
+        seterr(err, err_size, "job: failed to prepare sanitized spawn env");
+        return -1;
+    }
+    sp_ready = 1;
+
+    argv[argc++] = job->ppcrun_path;
+    for (i = 0u; i < job->libl.count && argc + 2u < 240u && n_allocs < 120u; i++) {
+        const IbmiLibEntry *e = &job->libl.entries[i];
+        char *spec;
+        size_t slen;
+        if (e->path[0] == '\0') continue;
+        slen = strlen(e->name) + strlen(e->path) + 4u;
+        spec = (char *)malloc(slen);
+        if (spec == NULL) goto cleanup;
+        if (e->name[0] != '\0') snprintf(spec, slen, "%s=%s", e->name, e->path);
+        else snprintf(spec, slen, "%s", e->path);
+        allocs[n_allocs++] = spec;
+        argv[argc++] = (char *)"--lib";
+        argv[argc++] = spec;
+    }
+    if (job->curlib[0] != '\0' && argc + 2u < 240u) {
+        argv[argc++] = (char *)"--curlib";
+        argv[argc++] = job->curlib;
+    }
+    if (job->user[0] != '\0' && argc + 2u < 240u) {
+        argv[argc++] = (char *)"--job-user";
+        argv[argc++] = job->user;
+    }
+    if (job->timestamp_explicit && job->iso_timestamp[0] != '\0' && argc + 2u < 240u) {
+        argv[argc++] = (char *)"--job-timestamp";
+        argv[argc++] = job->iso_timestamp;
+    }
+    if (job->qtemp_dir[0] != '\0' && argc + 2u < 240u) {
+        argv[argc++] = (char *)"--qtemp";
+        argv[argc++] = job->qtemp_dir;
+    }
+    if (lib_found != NULL && lib_found[0] != '\0') {
+        snprintf(target_buf, sizeof(target_buf), "%s/%s", lib_found, pgm_name);
+    } else {
+        snprintf(target_buf, sizeof(target_buf), "%s", pgm_name);
+    }
+    argv[argc++] = (char *)"--pgm";
+    argv[argc++] = target_buf;
+
+    for (i = 0u; i < n_args && argc + 2u < 248u && n_allocs < 126u && n_sent < 128u; i++) {
+        size_t alen = args[i].size;
+        char *hspec;
+        size_t bi;
+        if (alen == 0u || args[i].ptr == NULL) continue;
+        hspec = (char *)malloc(alen * 2u + 1u);
+        if (hspec == NULL) goto cleanup;
+        for (bi = 0u; bi < alen; bi++) {
+            uint8_t b = ((const uint8_t *)args[i].ptr)[bi];
+            hspec[bi * 2u] = hex_digits[b >> 4];
+            hspec[bi * 2u + 1u] = hex_digits[b & 0x0Fu];
+        }
+        hspec[alen * 2u] = '\0';
+        allocs[n_allocs++] = hspec;
+        arg_map[n_sent++] = i;
+        argv[argc++] = (char *)"--pep-arg";
+        argv[argc++] = hspec;
+    }
+    if (n_sent > 0u && argc + 1u < 254u) {
+        argv[argc++] = (char *)"--print-pep-args";
+    }
+    argv[argc] = NULL;
+
+    if (pipe(pipefd) != 0) {
+        seterr(err, err_size, "job: pipe failed spawning external runner");
+        goto cleanup;
+    }
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    ibmi_job_suspend_local_files(job);
+    pid = fork();
+    if (pid < 0) {
+        ibmi_job_resume_local_files(job);
+        seterr(err, err_size, "job: fork failed spawning external runner");
+        goto cleanup;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        (void)setpgid(0, 0);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        (void)dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        ibmi_safe_spawn_close_fds_from(3, 1024);
+        execve(sp.exe_path, argv, sp.envp);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    pipefd[1] = -1;
+
+    for (;;) {
+        struct pollfd pfd;
+        struct timespec now_ts;
+        long elapsed_ms, rem_ms;
+        int prc;
+        (void)clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000L
+                   + (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000L;
+        rem_ms = 60000L - elapsed_ms;
+        if (rem_ms <= 0L) {
+            timed_out = 1;
+            break;
+        }
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        prc = poll(&pfd, 1u, (int)(rem_ms > 5000L ? 5000L : rem_ms));
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) continue;
+        {
+            char chunk[4096];
+            ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (out_len + (size_t)n + 1u > out_cap) {
+                size_t ncap = out_cap == 0u ? 8192u : out_cap * 2u;
+                while (ncap < out_len + (size_t)n + 1u) ncap *= 2u;
+                if (ncap > 2u * 1024u * 1024u) break;
+                char *nb = (char *)realloc(out_buf, ncap);
+                if (nb == NULL) break;
+                out_buf = nb;
+                out_cap = ncap;
+            }
+            memcpy(out_buf + out_len, chunk, (size_t)n);
+            out_len += (size_t)n;
+            out_buf[out_len] = '\0';
+        }
+    }
+    close(pipefd[0]);
+    pipefd[0] = -1;
+
+    if (timed_out) {
+        (void)kill(-pid, SIGTERM);
+        (void)kill(pid, SIGTERM);
+        for (i = 0u; i < 20u; i++) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid || w < 0) break;
+            {
+                struct timespec sl = { 0, 25000000L };
+                (void)nanosleep(&sl, NULL);
+            }
+        }
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        ibmi_job_resume_local_files(job);
+        seterr(err, err_size, "job: *PGM '%s' timed out after 60s", target_buf);
+        goto cleanup;
+    }
+
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    ibmi_job_resume_local_files(job);
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        const char *msg = (out_buf != NULL && out_len > 0u) ? out_buf : "external runner failed";
+        char tail[220];
+        size_t start = 0u, j = 0u;
+        if (out_len > 200u) start = out_len - 200u;
+        while (start + j < out_len && j + 1u < sizeof(tail)) {
+            char ch = msg[start + j];
+            tail[j++] = (ch == '\n' || ch == '\r') ? ' ' : ch;
+        }
+        tail[j] = '\0';
+        seterr(err, err_size, "job: *PGM '%s' failed (exit=%d): %s",
+               target_buf, WIFEXITED(status) ? WEXITSTATUS(status) : -1, tail);
+        goto cleanup;
+    }
+
+    if (out_buf != NULL && n_sent > 0u) {
+        char *p = out_buf;
+        while (*p != '\0') {
+            char *nl = strchr(p, '\n');
+            if (nl != NULL) *nl = '\0';
+            if (strncmp(p, "pep_arg[", 8u) == 0) {
+                char *endp = NULL;
+                unsigned long idx = strtoul(p + 8, &endp, 10);
+                if (endp != NULL && endp[0] == ']' && endp[1] == '='
+                        && idx < n_sent) {
+                    size_t orig = arg_map[idx];
+                    if (orig < n_args && args[orig].ptr != NULL
+                            && (args[orig].flags == 0u || (args[orig].flags & IBMI_ARG_OUT))) {
+                        const char *hx = endp + 2;
+                        size_t bi = 0u;
+                        uint8_t *dst = (uint8_t *)args[orig].ptr;
+                        while (bi < args[orig].size && hx[0] != '\0' && hx[1] != '\0') {
+                            int hi = job_hex_nibble(hx[0]);
+                            int lo = job_hex_nibble(hx[1]);
+                            if (hi < 0 || lo < 0) break;
+                            dst[bi++] = (uint8_t)((hi << 4) | lo);
+                            hx += 2;
+                        }
+                    }
+                }
+            }
+            if (nl == NULL) break;
+            p = nl + 1;
+        }
+    }
+    rc = 0;
+
+cleanup:
+    if (pipefd[0] >= 0) close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    if (sp_ready) ibmi_safe_spawn_free(&sp);
+    free(out_buf);
+    for (i = 0u; i < n_allocs; i++) free(allocs[i]);
+    return rc;
+}
+
+void ibmi_job_suspend_local_files(IbmiJob *job)
+{
+    size_t i;
+    if (job == NULL) {
+        return;
+    }
+    for (i = 0u; i < job->open_file_count; i++) {
+        if (job->open_files[i] != NULL) {
+            (void)ibmi_store_h_local_suspend(job->open_files[i], NULL, 0u);
+        }
+    }
+}
+
+void ibmi_job_resume_local_files(IbmiJob *job)
+{
+    size_t i;
+    if (job == NULL) {
+        return;
+    }
+    for (i = 0u; i < job->open_file_count; i++) {
+        if (job->open_files[i] != NULL) {
+            (void)ibmi_store_h_local_resume(job->open_files[i], NULL, 0u);
+        }
+    }
+}
+
 int ibmi_job_call_native(IbmiJob *job, const char *lib_hint,
                          const char *pgm_name,
                          IbmiCallArg *args, size_t n_args,
@@ -819,21 +1299,54 @@ int ibmi_job_call_native(IbmiJob *job, const char *lib_hint,
         seterr(err, err_size, "job: invalid arguments to call_native");
         return -1;
     }
-    rc = ibmi_job_resolve_native(job, lib_hint, pgm_name,
-                                 so_path, sizeof(so_path), err, err_size);
-    if (rc == 1) {
-        seterr(err, err_size, "job: native program '%s' (.pgm.so) not found",
-               pgm_name);
-        return -1;
-    }
-    if (rc < 0) {
-        return -1;
+    if (job->ppcrun_path[0] != '\0' && strchr(pgm_name, '/') == NULL) {
+        int is_so = 1;
+        char lib_found[32];
+        lib_found[0] = '\0';
+        rc = ibmi_job_resolve_program_kind(job, lib_hint, pgm_name,
+                                           &is_so, lib_found, sizeof(lib_found),
+                                           so_path, sizeof(so_path), err, err_size);
+        if (rc == 1) {
+            seterr(err, err_size, "job: program '%s' (.pgm.so or *PGM) not found",
+                   pgm_name);
+            return -1;
+        }
+        if (rc < 0) {
+            return -1;
+        }
+        if (!is_so) {
+            return job_call_via_external_runner(job, lib_found, pgm_name,
+                                                args, n_args, err, err_size);
+        }
+    } else {
+        rc = ibmi_job_resolve_native(job, lib_hint, pgm_name,
+                                     so_path, sizeof(so_path), err, err_size);
+        if (rc == 1) {
+            seterr(err, err_size, "job: native program '%s' (.pgm.so) not found",
+                   pgm_name);
+            return -1;
+        }
+        if (rc < 0) {
+            return -1;
+        }
     }
 
     for (i = 0; i < job->loaded_so_count; i++) {
         if (strcmp(job->loaded_sos[i].path, so_path) == 0
                 && job->loaded_sos[i].entry != NULL) {
-            return job->loaded_sos[i].entry(job, args, n_args, err, err_size);
+            ibmi_job_suspend_local_files(job);
+            rc = job->loaded_sos[i].entry(job, args, n_args, err, err_size);
+            ibmi_job_resume_local_files(job);
+            return rc;
+        }
+    }
+    for (i = 0; i < job->extra_loaded_so_count; i++) {
+        if (strcmp(job->extra_loaded_sos[i].path, so_path) == 0
+                && job->extra_loaded_sos[i].entry != NULL) {
+            ibmi_job_suspend_local_files(job);
+            rc = job->extra_loaded_sos[i].entry(job, args, n_args, err, err_size);
+            ibmi_job_resume_local_files(job);
+            return rc;
         }
     }
 
@@ -859,11 +1372,37 @@ int ibmi_job_call_native(IbmiJob *job, const char *lib_hint,
         snprintf(slot->path, sizeof(slot->path), "%s", so_path);
         slot->dl_handle = dl;
         slot->entry = entry;
-        return entry(job, args, n_args, err, err_size);
+        ibmi_job_suspend_local_files(job);
+        rc = entry(job, args, n_args, err, err_size);
+        ibmi_job_resume_local_files(job);
+        return rc;
     }
 
+    /* Retain & cache overflow loaded_sos until ibmi_job_free() (after activation
+     * group destructors run) so modules returning *INLR=*OFF never hit
+     * use-after-dlclose or redundant dlopen(). */
+    if (job->extra_loaded_so_count >= job->extra_loaded_so_cap) {
+        size_t ncap = job->extra_loaded_so_cap == 0u ? 16u : job->extra_loaded_so_cap * 2u;
+        IbmiJobLoadedSo *grown = (IbmiJobLoadedSo *)realloc(
+            job->extra_loaded_sos, ncap * sizeof(*grown));
+        if (grown == NULL) {
+            (void)dlclose(dl);
+            seterr(err, err_size, "job: out of memory tracking loaded .so handle");
+            return -1;
+        }
+        job->extra_loaded_sos = grown;
+        job->extra_loaded_so_cap = ncap;
+    }
+    {
+        IbmiJobLoadedSo *slot = &job->extra_loaded_sos[job->extra_loaded_so_count++];
+        memset(slot, 0, sizeof(*slot));
+        snprintf(slot->path, sizeof(slot->path), "%s", so_path);
+        slot->dl_handle = dl;
+        slot->entry = entry;
+    }
+    ibmi_job_suspend_local_files(job);
     rc = entry(job, args, n_args, err, err_size);
-    (void)dlclose(dl);
+    ibmi_job_resume_local_files(job);
     return rc;
 }
 

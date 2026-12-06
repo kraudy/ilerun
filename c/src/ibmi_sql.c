@@ -3116,6 +3116,7 @@ static int sql_exec_for_loop(const SqlExecTarget *target, const char **p,
     {
         unsigned for_depth = 1u;
         unsigned beg_depth = 0u;
+        unsigned case_depth = 0u;
         for (;;) {
             IbmiSqlTok bt;
             const char *tok_pos = *p;
@@ -3139,17 +3140,21 @@ static int sql_exec_for_loop(const SqlExecTarget *target, const char **p,
                             for_depth++;
                         }
                     }
+                } else if (strcmp(bt.text, "CASE") == 0) {
+                    case_depth++;
                 } else if (strcmp(bt.text, "END") == 0) {
                     IbmiSqlTok nxt;
                     if (sql_peek_tok(*p, &nxt) == IBMI_SQL_TOK_IDENT
                             && strcmp(nxt.text, "FOR") == 0) {
-                        if (for_depth == 1u && beg_depth == 0u) {
+                        if (for_depth == 1u && beg_depth == 0u && case_depth == 0u) {
                             body_end = tok_pos;
                             (void)ibmi_sql_lex_next(p, &nxt); /* consume FOR */
                             break;
                         }
                         if (for_depth > 1u) for_depth--;
                         (void)ibmi_sql_lex_next(p, &nxt);
+                    } else if (case_depth > 0u) {
+                        case_depth--;
                     } else if (beg_depth > 0u) {
                         beg_depth--;
                     }
@@ -3265,12 +3270,36 @@ static int sql_exec_begin_block(const SqlExecTarget *target, const char **p,
                                 unsigned depth, char *err, size_t err_size)
 {
     IbmiSqlTok peek;
+    int is_atomic = 0;
+    int started_pg_tx = 0;
+    int used_pg_sp = 0;
     if (depth > 16u) {
         sql_seterr(err, err_size, "BEGIN block nesting too deep");
         return -1;
     }
+    char sp_name[48];
+    snprintf(sp_name, sizeof(sp_name), "ibmi_atomic_sp_%u", depth);
     if (sql_peek_tok(*p, &peek) == IBMI_SQL_TOK_IDENT && strcmp(peek.text, "ATOMIC") == 0) {
         (void)ibmi_sql_lex_next(p, &peek);
+        is_atomic = 1;
+        if (target == NULL || target->pg == NULL) {
+            sql_seterr(err, err_size,
+                       "BEGIN ATOMIC requires transactional PostgreSQL backend");
+            return -1;
+        }
+        if (ibmi_pg_in_transaction(target->pg)) {
+            char sp_sql[96];
+            snprintf(sp_sql, sizeof(sp_sql), "SAVEPOINT %s", sp_name);
+            if (ibmi_pg_exec_simple(target->pg, sp_sql, err, err_size) != 0) {
+                return -1;
+            }
+            used_pg_sp = 1;
+        } else {
+            if (ibmi_pg_exec_simple(target->pg, "BEGIN", err, err_size) != 0) {
+                return -1;
+            }
+            started_pg_tx = 1;
+        }
     }
     for (;;) {
         IbmiSqlTok verb, sep;
@@ -3279,19 +3308,31 @@ static int sql_exec_begin_block(const SqlExecTarget *target, const char **p,
         int rc = -1;
         if (sql_skip_ws_and_comments(p) != 0) {
             sql_seterr(err, err_size, "BEGIN: unterminated block comment");
-            return -1;
+            goto atomic_fail;
         }
         stmt_start = *p;
         if (ibmi_sql_lex_next(p, &verb) == IBMI_SQL_TOK_EOF) {
             sql_seterr(err, err_size, "BEGIN: missing END");
-            return -1;
+            goto atomic_fail;
         }
         if (verb.kind == IBMI_SQL_TOK_SEMI) continue;
         if (verb.kind != IBMI_SQL_TOK_IDENT) {
             sql_seterr(err, err_size, "BEGIN: expected SQL keyword, got '%s'", verb.text);
-            return -1;
+            goto atomic_fail;
         }
         if (strcmp(verb.text, "END") == 0) {
+            if (is_atomic) {
+                if (used_pg_sp) {
+                    char sp_sql[96];
+                    snprintf(sp_sql, sizeof(sp_sql), "RELEASE SAVEPOINT %s", sp_name);
+                    (void)ibmi_pg_exec_simple(target->pg, sp_sql, NULL, 0u);
+                } else if (started_pg_tx) {
+                    if (ibmi_pg_exec_simple(target->pg, "COMMIT",
+                                            err, err_size) != 0) {
+                        return -1;
+                    }
+                }
+            }
             return 0;
         }
         if (strcmp(verb.text, "FOR") == 0) {
@@ -3306,14 +3347,27 @@ static int sql_exec_begin_block(const SqlExecTarget *target, const char **p,
             case SQL_STMT_BEGIN:  rc = sql_exec_begin_block(target, p, depth + 1u, err, err_size); break;
             default:
                 sql_seterr(err, err_size, "BEGIN: unsupported SQL statement '%s'", verb.text);
-                return -1;
+                goto atomic_fail;
             }
         }
-        if (rc != 0) return -1;
+        if (rc != 0) goto atomic_fail;
         if (sql_peek_tok(*p, &sep) == IBMI_SQL_TOK_SEMI) {
             (void)ibmi_sql_lex_next(p, &sep);
         }
     }
+atomic_fail:
+    if (is_atomic && target != NULL && target->pg != NULL) {
+        if (used_pg_sp) {
+            char sp_sql[96];
+            snprintf(sp_sql, sizeof(sp_sql), "ROLLBACK TO SAVEPOINT %s", sp_name);
+            (void)ibmi_pg_exec_simple(target->pg, sp_sql, NULL, 0u);
+            snprintf(sp_sql, sizeof(sp_sql), "RELEASE SAVEPOINT %s", sp_name);
+            (void)ibmi_pg_exec_simple(target->pg, sp_sql, NULL, 0u);
+        } else if (started_pg_tx) {
+            (void)ibmi_pg_exec_simple(target->pg, "ROLLBACK", NULL, 0u);
+        }
+    }
+    return -1;
 }
 
 static int sql_exec_script_target(const SqlExecTarget *target,

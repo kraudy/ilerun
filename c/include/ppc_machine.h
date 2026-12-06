@@ -595,6 +595,11 @@ typedef struct {
                  uint8_t *record, size_t capacity, uint64_t *ordinal);
     int (*setll)(void *store, const uint8_t *key, size_t key_len);
     int (*setgt)(void *store, const uint8_t *key, size_t key_len);
+    int (*setll_probe)(void *store, const uint8_t *key, size_t key_len,
+                       int *found_out, int *equal_out);
+    int (*setgt_probe)(void *store, const uint8_t *key, size_t key_len,
+                       int *found_out);
+    uint64_t (*record_count)(void *store);
     int (*reade)(void *store, const uint8_t *key, size_t key_len,
                  uint8_t *record, size_t capacity, uint64_t *ordinal);
     int (*readpe)(void *store, const uint8_t *key, size_t key_len,

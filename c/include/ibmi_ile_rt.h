@@ -502,6 +502,7 @@ int ibmi_rt_dtaara_out_num128(IbmiJob *job, const char *lib_hint, const char *na
 /* Date / Time / Timestamp helpers (ASCII *ISO "YYYY-MM-DD", delegating to
  * ibmi_dt for calendar math and format conversion). */
 int ibmi_rt_date_now(const IbmiJob *job, char out[11]);
+int ibmi_rt_job_date(const IbmiJob *job, char out[11]);
 int ibmi_rt_time_now(const IbmiJob *job, char out[9]);
 int ibmi_rt_timestamp_now(const IbmiJob *job, char out[27]);
 int ibmi_rt_date_add_days(const char *iso_in, int64_t days, char out[11]);
@@ -638,5 +639,23 @@ void ibmi_rt_file_copy_rec_to_ds(const IbmiRpgFile *f,
                                  uint8_t *ds_raw, size_t ds_len);
 void ibmi_rt_file_copy_ds_to_rec(IbmiRpgFile *f,
                                  const uint8_t *ds_raw, size_t ds_len);
+
+ibmi_i128_t ibmi_rt_lookup_str(const char *needle, const char *arr_base,
+                               size_t stride, size_t max_elems, int cmp_mode,
+                               ibmi_i128_t start_pos, ibmi_i128_t count);
+ibmi_i128_t ibmi_rt_lookup_ds_str(const char *needle, const uint8_t *raw,
+                                  size_t raw_len, size_t base_off,
+                                  size_t elem_len, size_t stride,
+                                  size_t max_elems, int is_varchar, int cmp_mode,
+                                  ibmi_i128_t start_pos, ibmi_i128_t count);
+ibmi_i128_t ibmi_rt_lookup_ds_num(ibmi_i128_t needle, const uint8_t *raw,
+                                  size_t raw_len, size_t base_off,
+                                  int nkind, unsigned digits, unsigned scale,
+                                  size_t elem_len, size_t stride,
+                                  size_t max_elems, int cmp_mode,
+                                  ibmi_i128_t start_pos, ibmi_i128_t count);
+ibmi_i128_t ibmi_rt_lookup_num(ibmi_i128_t needle, const ibmi_i128_t *arr,
+                               size_t max_elems, int cmp_mode,
+                               ibmi_i128_t start_pos, ibmi_i128_t count);
 
 #endif /* IBMI_ILE_RT_H */

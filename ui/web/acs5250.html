@@ -1602,7 +1602,7 @@
       };
       sock.onerror = () => {
         if (ws !== sock) return;
-        oiaBanner.textContent = 'WebSocket error on ' + url + ' (check ibmitermd --http 8080 or click Demo).';
+        oiaBanner.textContent = 'WebSocket error on ' + rawUrl + ' (check ibmitermd --http 8080 or click Demo).';
       };
     } catch (err) {
       ws = null;

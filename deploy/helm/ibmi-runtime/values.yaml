@@ -140,6 +140,7 @@ pdb:
 networkPolicy:
   enabled: true
   postgresPort: 5432
+  postgresCidr: ""
 
 persistence:
   # Optional pre-existing ReadOnlyMany/ReadWriteMany PVC holding `.savf` / `.pgm.so`

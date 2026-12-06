@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ebcdic_tables.h"
 #include "ibmi_cl.h"
 #include "ibmi_dsp.h"
 #include "ibmi_lib.h"
@@ -81,6 +82,9 @@ typedef struct {
     const char *pg_conninfo;
     const char *pg_fd;
     const char *pg_schema;
+    const char *curlib;
+    const char *qtemp_pg_schema;
+    const char *max_steps;
 } Options;
 
 /* One descriptor per command-line option.  Value options store into
@@ -434,6 +438,25 @@ static int job_unlock(void *store)
     return map_store_status(ibmi_store_unlock((IbmiStore *)store));
 }
 
+static int job_setll_probe(void *store, const uint8_t *key, size_t key_len,
+                           int *found_out, int *equal_out)
+{
+    return map_store_status(ibmi_store_setll_probe((IbmiStore *)store, key,
+                                                   key_len, found_out, equal_out));
+}
+
+static int job_setgt_probe(void *store, const uint8_t *key, size_t key_len,
+                           int *found_out)
+{
+    return map_store_status(ibmi_store_setgt_probe((IbmiStore *)store, key,
+                                                   key_len, found_out));
+}
+
+static uint64_t job_record_count(void *store)
+{
+    return ibmi_store_record_count((const IbmiStore *)store);
+}
+
 static void job_close(void *store)
 {
     (void)ibmi_store_close((IbmiStore *)store);
@@ -543,6 +566,28 @@ static int job_h_setgt(void *store, const uint8_t *key, size_t key_len)
 {
     IbmiStoreHandle *h = (IbmiStoreHandle *)store;
     return map_handle_status("setgt", h, ibmi_store_h_setgt(h, key, key_len));
+}
+
+static int job_h_setll_probe(void *store, const uint8_t *key, size_t key_len,
+                             int *found_out, int *equal_out)
+{
+    IbmiStoreHandle *h = (IbmiStoreHandle *)store;
+    return map_handle_status("setll_probe", h,
+                             ibmi_store_h_setll_probe(h, key, key_len,
+                                                      found_out, equal_out));
+}
+
+static int job_h_setgt_probe(void *store, const uint8_t *key, size_t key_len,
+                             int *found_out)
+{
+    IbmiStoreHandle *h = (IbmiStoreHandle *)store;
+    return map_handle_status("setgt_probe", h,
+                             ibmi_store_h_setgt_probe(h, key, key_len, found_out));
+}
+
+static uint64_t job_h_record_count(void *store)
+{
+    return ibmi_store_h_record_count((IbmiStoreHandle *)store);
 }
 
 static int job_h_reade(void *store, const uint8_t *key, size_t key_len,
@@ -747,6 +792,9 @@ static int add_job_file_store(PpcMachine *machine, const char *name,
     file->chain = job_chain;
     file->setll = job_setll;
     file->setgt = job_setgt;
+    file->setll_probe = job_setll_probe;
+    file->setgt_probe = job_setgt_probe;
+    file->record_count = job_record_count;
     file->reade = job_reade;
     file->readpe = job_readpe;
     file->close = shared ? job_close_shared : job_close;
@@ -791,6 +839,9 @@ static int add_job_file_handle(PpcMachine *machine, const char *name,
     file->chain = job_h_chain;
     file->setll = job_h_setll;
     file->setgt = job_h_setgt;
+    file->setll_probe = job_h_setll_probe;
+    file->setgt_probe = job_h_setgt_probe;
+    file->record_count = job_h_record_count;
     file->reade = job_h_reade;
     file->readpe = job_h_readpe;
     file->close = job_h_close;
@@ -1458,7 +1509,7 @@ static int add_job_data_area_with_path(PpcMachine *machine, const char *name,
                                        const char *backing_path,
                                        char *err, size_t err_size)
 {
-    char copy[256];
+    char copy[2200];
     char *type;
     char *digits_text;
     char *decimals_text;
@@ -1490,6 +1541,78 @@ static int add_job_data_area_with_path(PpcMachine *machine, const char *name,
         goto shape;
     }
     *colon++ = '\0';
+    if (strcmp(type, "CHAR") == 0 || strcmp(type, "LGL") == 0) {
+        unsigned clen = 0u;
+        char *val_p;
+        size_t vlen, k;
+        uint8_t *dst;
+        int is_lgl = (strcmp(type, "LGL") == 0);
+        char *len_text = colon;
+        colon = strchr(len_text, ':');
+        if (colon == NULL) goto shape;
+        *colon++ = '\0';
+        val_p = colon;
+        if (parse_unsigned_field(len_text, &clen) != 0 || clen == 0u
+                || clen > IBMI_DTAARA_MAX_BYTES) {
+            snprintf(err, err_size, "data area %s: bad %s length '%s'",
+                     name, type, len_text);
+            return -1;
+        }
+        if (is_lgl) clen = 1u;
+        if (strlen(name) >= sizeof(machine->job_data_areas[0].name)) {
+            snprintf(err, err_size, "data area: name '%s' is too long", name);
+            return -1;
+        }
+        if (machine->n_job_data_areas >= PPC_MAX_JOB_DATA_AREAS) {
+            snprintf(err, err_size, "data area: too many --data-area rows");
+            return -1;
+        }
+        for (i = 0; i < machine->n_job_data_areas; i++) {
+            if (strcmp(machine->job_data_areas[i].name, name) == 0) {
+                snprintf(err, err_size, "data area: duplicate area %s", name);
+                return -1;
+            }
+        }
+        if (backing_path != NULL
+                && strlen(backing_path) >= sizeof(machine->job_data_areas[0].path)) {
+            snprintf(err, err_size, "data area %s: backing path is too long", name);
+            return -1;
+        }
+        area = &machine->job_data_areas[machine->n_job_data_areas];
+        memset(area, 0, sizeof(*area));
+        snprintf(area->name, sizeof(area->name), "%s", name);
+        area->type = is_lgl ? PPC_JOB_DATA_AREA_LGL : PPC_JOB_DATA_AREA_CHAR;
+        area->length = clen;
+        if (backing_path != NULL && backing_path[0] != '\0') {
+            snprintf(area->path, sizeof(area->path), "%s", backing_path);
+        }
+        if (clen <= sizeof(area->value)) {
+            dst = area->value;
+        } else {
+            area->ext_value = (uint8_t *)malloc(clen);
+            if (area->ext_value == NULL) {
+                snprintf(err, err_size, "data area %s: out of memory (%u bytes)", name, clen);
+                return -1;
+            }
+            dst = area->ext_value;
+        }
+        vlen = strlen(val_p);
+        while (vlen > 0u && (val_p[vlen - 1u] == '\n' || val_p[vlen - 1u] == '\r')) {
+            vlen--;
+        }
+        if (is_lgl) {
+            dst[0] = (vlen > 0u && val_p[0] == '1') ? 0xF1u : 0xF0u;
+        } else {
+            memset(dst, 0x40, clen);
+            if (vlen > clen) vlen = clen;
+            for (k = 0u; k < vlen; k++) {
+                uint8_t eb = ibmi_latin1_to_cp037[(unsigned char)val_p[k]];
+                dst[k] = eb ? eb : 0x40u;
+            }
+        }
+        machine->n_job_data_areas++;
+        return 0;
+    }
     digits_text = colon;
     colon = strchr(digits_text, ':');
     if (colon == NULL) {
@@ -1869,6 +1992,9 @@ static int parse_cli_options(int argc, char **argv, Options *options)
         {"--pg", &options->pg_conninfo, NULL, 0},
         {"--pg-fd", &options->pg_fd, NULL, 0},
         {"--pg-schema", &options->pg_schema, NULL, 0},
+        {"--curlib", &options->curlib, NULL, 0},
+        {"--qtemp-pg-schema", &options->qtemp_pg_schema, NULL, 0},
+        {"--max-steps", &options->max_steps, NULL, 0},
         {"--help", NULL, NULL, 1},
     };
     return parse_options(argc, argv, defs, sizeof(defs) / sizeof(defs[0]),
@@ -2116,8 +2242,28 @@ static int attach_deferred_dspf_script(PpcMachine *machine,
     return 0;
 }
 
+static int ppc_pg_is_forbidden_ident(const char *s)
+{
+    if (s == NULL || s[0] == '\0') return 0;
+    if (tolower((unsigned char)s[0]) == 'p' && tolower((unsigned char)s[1]) == 'g'
+            && s[2] == '_') {
+        return 1;
+    }
+    if (s[0] == '_' && tolower((unsigned char)s[1]) == 'i'
+            && tolower((unsigned char)s[2]) == 'b'
+            && tolower((unsigned char)s[3]) == 'm'
+            && tolower((unsigned char)s[4]) == 'i'
+            && s[5] == '_') {
+        return 1;
+    }
+    if (eq_ascii_ci(s, "information_schema")) return 1;
+    return 0;
+}
+
 static int try_open_pg_job_file(PpcMachine *machine, const char *name,
-                                const char *library, IbmiStoreMode mode,
+                                const char *reg_name,
+                                const char *library, const char *qtemp_pg_schema,
+                                IbmiStoreMode mode,
                                 char *fallback_err, size_t fallback_err_size,
                                 char *err, size_t err_size)
 {
@@ -2132,14 +2278,29 @@ static int try_open_pg_job_file(PpcMachine *machine, const char *name,
     if (machine == NULL || machine->pg_client == NULL) {
         return 1;
     }
-    if (library != NULL && library[0] != '\0'
-            && !eq_ascii_ci(library, "*LIBL")
-            && !eq_ascii_ci(library, "*CURLIB")) {
-        cands[n_cands++] = library;
+    if (ppc_pg_is_forbidden_ident(name)
+            || (library != NULL && library[0] != '\0' && ppc_pg_is_forbidden_ident(library))) {
+        snprintf(err, err_size, "pg: forbidden system schema/table '%s/%s'",
+                 library != NULL ? library : "", name != NULL ? name : "");
+        return -1;
     }
-    def_schema = machine->pg_schema[0] != '\0' ? machine->pg_schema : "public";
-    if (n_cands == 0 || !eq_ascii_ci(cands[0], def_schema)) {
-        cands[n_cands++] = def_schema;
+    if (library != NULL && eq_ascii_ci(library, "QTEMP")) {
+        /* Never fall through from QTEMP to shared def_schema! */
+        if (qtemp_pg_schema != NULL && qtemp_pg_schema[0] != '\0') {
+            cands[n_cands++] = qtemp_pg_schema;
+        } else {
+            return 1;
+        }
+    } else {
+        if (library != NULL && library[0] != '\0'
+                && !eq_ascii_ci(library, "*LIBL")
+                && !eq_ascii_ci(library, "*CURLIB")) {
+            cands[n_cands++] = library;
+        }
+        def_schema = machine->pg_schema[0] != '\0' ? machine->pg_schema : "public";
+        if (n_cands == 0 || !eq_ascii_ci(cands[0], def_schema)) {
+            cands[n_cands++] = def_schema;
+        }
     }
 
     for (ci = 0; ci < n_cands; ci++) {
@@ -2159,10 +2320,11 @@ static int try_open_pg_job_file(PpcMachine *machine, const char *name,
                 lib_up[k] = (char)toupper((unsigned char)cands[ci][k]);
             }
             lib_up[k] = '\0';
+            const char *eff_reg = (reg_name != NULL && reg_name[0] != '\0') ? reg_name : name;
             if (lib_up[0] != '\0') {
-                snprintf(qual, sizeof(qual), "%s/%s", lib_up, name);
+                snprintf(qual, sizeof(qual), "%s/%s", lib_up, eff_reg);
             } else {
-                snprintf(qual, sizeof(qual), "%s", name);
+                snprintf(qual, sizeof(qual), "%s", eff_reg);
             }
             snprintf(label, sizeof(label), "pg:%s.%s", cands[ci], name);
             return add_job_file_handle(machine, qual, pg_handle, NULL, mode,
@@ -2203,19 +2365,43 @@ static int libl_file_resolver_cb(void *context, PpcMachine *machine,
         return 1;
     }
     if (kind_hint != PPC_FILE_DSPF && ctx->parent_cl_job != NULL) {
-        char ovr_path[IBMI_CL_MAX_PATH];
-        int orc = ibmi_cl_resolve_override(ctx->parent_cl_job, name,
-                                           ovr_path, sizeof(ovr_path));
-        if (orc < 0) {
-            snprintf(err, err_size, "job file: cannot resolve OVRDBF for %s",
-                     name);
-            return -1;
+        int oi;
+        const IbmiClOverride *ov = NULL;
+        for (oi = ctx->parent_cl_job->n_overrides - 1; oi >= 0; oi--) {
+            if (eq_ascii_ci(ctx->parent_cl_job->overrides[oi].file, name)) {
+                ov = &ctx->parent_cl_job->overrides[oi];
+                break;
+            }
         }
-        if (orc == 0) {
-            return add_job_file_path(machine, name, ovr_path,
-                                     writable ? IBMI_STORE_UPDATE
-                                              : IBMI_STORE_INPUT,
-                                     err, err_size);
+        if (ov != NULL) {
+            if (machine->pg_client != NULL) {
+                char pg_fb[256];
+                int prc = try_open_pg_job_file(
+                    machine, ov->to_file, name,
+                    ov->to_library[0] ? ov->to_library : library,
+                    ctx->options ? ctx->options->qtemp_pg_schema : NULL,
+                    writable ? IBMI_STORE_UPDATE : IBMI_STORE_INPUT,
+                    pg_fb, sizeof(pg_fb), err, err_size);
+                if (prc <= 0) {
+                    return prc;
+                }
+            }
+            {
+                char ovr_path[IBMI_CL_MAX_PATH];
+                int orc = ibmi_cl_resolve_override(ctx->parent_cl_job, name,
+                                                   ovr_path, sizeof(ovr_path));
+                if (orc < 0) {
+                    snprintf(err, err_size, "job file: cannot resolve OVRDBF for %s",
+                             name);
+                    return -1;
+                }
+                if (orc == 0) {
+                    return add_job_file_path(machine, name, ovr_path,
+                                             writable ? IBMI_STORE_UPDATE
+                                                      : IBMI_STORE_INPUT,
+                                             err, err_size);
+                }
+            }
         }
     }
     if (ctx->libl != NULL && (kind_hint == PPC_FILE_DSPF || kind_hint < 0)) {
@@ -2268,7 +2454,15 @@ static int libl_file_resolver_cb(void *context, PpcMachine *machine,
         char pg_fallback_err[512];
         pg_fallback_err[0] = '\0';
         if (machine->pg_client != NULL) {
-            rc = try_open_pg_job_file(machine, name, library, path_mode,
+            const char *eff_lib = library;
+            if (eff_lib != NULL && eq_ascii_ci(eff_lib, "*CURLIB")
+                    && ctx->options != NULL && ctx->options->curlib != NULL
+                    && ctx->options->curlib[0] != '\0') {
+                eff_lib = ctx->options->curlib;
+            }
+            rc = try_open_pg_job_file(machine, name, NULL, eff_lib,
+                                      ctx->options ? ctx->options->qtemp_pg_schema : NULL,
+                                      path_mode,
                                       pg_fallback_err, sizeof(pg_fallback_err),
                                       err, err_size);
             if (rc <= 0) {
@@ -2321,7 +2515,7 @@ static int libl_data_area_resolver_cb(void *context, PpcMachine *machine,
     int is_native = 0;
     char path[512];
     char lib_found[32];
-    char spec[256];
+    char spec[2200];
     FILE *f;
     size_t n;
     int rc;
@@ -2435,7 +2629,7 @@ static void populate_cl_job_from_libl(IbmiClJob *job, const IbmiLibList *libl,
 }
 
 #define PPC_CHILD_MAX_PARMS 16u
-#define PPC_CHILD_PARM_SLICE 256u
+#define PPC_CHILD_PARM_SLICE 2048u
 #define PPC_CHILD_MAX_DEPTH 8u
 
 typedef struct {
@@ -2558,6 +2752,8 @@ static int build_child_options(const ChildExecContext *ctx, const char *program,
         child_options->pg_conninfo = parent->pg_conninfo;
         child_options->pg_fd = NULL;
         child_options->pg_schema = parent->pg_schema;
+        child_options->curlib = parent->curlib;
+        child_options->qtemp_pg_schema = parent->qtemp_pg_schema;
         return 0;
     }
     snprintf(stop_out, stop_size,
@@ -2660,7 +2856,7 @@ static int rpg_child_call_cb(void *ctx_ptr, PpcMachine *caller,
     char arg_buf[8192];
     char *child_argv[128];
     Options child_options;
-    ChildCallBridge bridge;
+    ChildCallBridge *bridge;
     size_t i;
     int rc;
 
@@ -2706,16 +2902,27 @@ static int rpg_child_call_cb(void *ctx_ptr, PpcMachine *caller,
             }
         }
     }
-    memset(&bridge, 0, sizeof(bridge));
-    bridge.caller = caller;
-    bridge.arg_addrs = arg_addrs;
-    bridge.n_args = n_args;
+    bridge = (ChildCallBridge *)calloc(1u, sizeof(*bridge));
+    if (bridge == NULL) {
+        for (i = 0; i < caller->n_job_files; i++) {
+            PpcJobFile *jf = &caller->job_files[i];
+            if (jf->kind == PPC_FILE_DISK && jf->store != NULL && !jf->is_store_handle) {
+                (void)ibmi_store_resume((IbmiStore *)jf->store, NULL, 0u);
+            }
+        }
+        snprintf(stop_out, stop_size, "child-pgm %s: out of memory", program);
+        return -1;
+    }
+    bridge->caller = caller;
+    bridge->arg_addrs = arg_addrs;
+    bridge->n_args = n_args;
     rc = run_options_exec_bridge(&child_options, ctx->libl,
                                  ctx->parent_cl_job, ctx->shared_log,
                                  ctx->term_srv, ctx->pg_client,
                                  ctx->pg_schema, 1,
-                                 &bridge, ctx->depth + 1u,
+                                 bridge, ctx->depth + 1u,
                                  stop_out, stop_size);
+    free(bridge);
     for (i = 0; i < caller->n_job_files; i++) {
         PpcJobFile *jf = &caller->job_files[i];
         if (jf->kind == PPC_FILE_DISK && jf->store != NULL
@@ -3578,7 +3785,14 @@ static int run_options_exec_inner(const Options *options,
         return 1;
     }
     started = now_seconds();
-    stop = ppc_run(&machine, 10000000);
+    {
+        uint64_t step_cap = 10000000ULL;
+        if (options->max_steps != NULL && options->max_steps[0] != '\0') {
+            unsigned long long parsed = strtoull(options->max_steps, NULL, 10);
+            if (parsed > 0ULL) step_cap = (uint64_t)parsed;
+        }
+        stop = ppc_run(&machine, step_cap);
+    }
     elapsed = now_seconds() - started;
     if (!is_child && local_log.file != NULL) {
         int log_failed = fflush(local_log.file) != 0;
